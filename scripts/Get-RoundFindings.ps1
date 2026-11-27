@@ -11,10 +11,45 @@ $ErrorActionPreference = 'Stop'
 $reportScript = Join-Path $PSScriptRoot '..\..\archon-review\scripts\Get-ArchonRunReport.ps1'
 $report = & $reportScript -Transcript $Transcript -Workspace $Workspace | ConvertFrom-Json
 
+# Setups with more than two reviewers report each finding's median priority and every peer's
+# verdict. The two-reviewer setup reports the one peer's verdict instead; the median of its two
+# votes, the proposed priority and the peer's, is the lower one. Disputes and requests for
+# evidence rank below P3.
+$voteRank = @{ P0 = 0; P1 = 1; P2 = 2; P3 = 3; dispute = 4; needs_evidence = 4 }
+function ConvertTo-MedianFinding($Finding) {
+    if ($Finding.PSObject.Properties['Priority']) { return $Finding }
+    $peer = $Finding.AssessedBy -replace '^cross_check_'
+    $vote = switch -CaseSensitive ($Finding.Verdict) {
+        # A confirmation without a priority accepts the proposed one.
+        'confirmed' { if ($Finding.PeerPriority -cin @('P0', 'P1', 'P2', 'P3')) { $Finding.PeerPriority } else { $Finding.ProposedPriority } }
+        'disputed' { 'dispute' }
+        'needs_evidence' { 'needs_evidence' }
+        default { $null }
+    }
+    $priority = if (!$vote) { 'unknown' }
+        elseif ($voteRank[$vote] -gt $voteRank[$Finding.ProposedPriority]) { $vote }
+        else { $Finding.ProposedPriority }
+    [pscustomobject]@{
+        Key = "$($Finding.Origin -replace '^review_')/$($Finding.Id)"
+        Location = $Finding.Location
+        Evidence = $Finding.Evidence
+        Impact = $Finding.Impact
+        ProposedFix = $Finding.ProposedFix
+        Priority = $priority
+        Votes = @($Finding.ProposedPriority, $vote | Where-Object { $_ })
+        Assessments = @([pscustomobject]@{
+            Reviewer = "review_$peer"
+            Verdict = $Finding.Verdict
+            Priority = $Finding.PeerPriority
+            Rationale = $Finding.PeerRationale
+        })
+    }
+}
+
 # A finding is fixed when its priority, the median of all reviewers' votes, is P0-P2.
 $fix = [Collections.Generic.List[object]]::new()
 $notFixed = [Collections.Generic.List[object]]::new()
-foreach ($finding in $report.Findings) {
+foreach ($finding in @($report.Findings | ForEach-Object { ConvertTo-MedianFinding $_ })) {
     $reason = switch -CaseSensitive ($finding.Priority) {
         { $_ -cin @('P0', 'P1', 'P2') } { $null; break }
         'P3' { 'low_priority' }
