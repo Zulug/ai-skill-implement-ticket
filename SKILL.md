@@ -1,6 +1,6 @@
 ---
 name: implement-ticket
-description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has archon-review implement and review it, loops implementer fixes and reviews until no finding both reviewers agree is P0–P2 remains (at most 3 rounds), runs /simplify, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
+description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has archon-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains (at most 3 rounds), runs /simplify, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
 ---
 
 # Implement ticket
@@ -67,7 +67,7 @@ After each run, classify its findings:
 & 'C:\Users\User\.agents\skills\implement-ticket\scripts\Get-RoundFindings.ps1' -Transcript $transcript -Workspace $root
 ```
 
-`Fix` lists the findings the peer confirmed and both reviewers rated P0–P2. `NotFixed` lists the rest with a `Reason`: `peer_disputed`, `peer_needs_evidence`, `low_priority` (a reviewer rated it P3), or `not_cross_checked`.
+`Fix` lists the findings whose `Priority` is P0–P2. That priority is the median of the reviewers' votes: the finder's proposed priority and each peer's verdict, with disputes and requests for evidence ranked below P3. `NotFixed` lists the rest with a `Reason`: `peer_disputed`, `peer_needs_evidence`, `low_priority` (the median is P3), or `not_cross_checked`.
 
 Then:
 
@@ -75,7 +75,7 @@ Then:
 2. **Blocked implementer.** If `Implementer.Status` is `blocked`, ask the user its `Questions` and rerun: round 1 with the answers added to the brief, a later round by continuing from the blocked run with the answers added to the corrections. A blocked run does not count as a round.
 3. **Record** every `NotFixed` finding in the ledger with its round.
 4. **Done?** If `Fix` is empty, leave the loop.
-5. **Check each `Fix` finding against the code.** Merge duplicates the two reviewers raised separately. If you are convinced a finding is wrong although both reviewers agree, ask the user whether to fix or dismiss it. Add a dismissed finding to the brief's dismissed list and to the ledger with the reason `dismissed_by_user`. If a fix needs a decision the brief does not settle, ask the user and add the answer to the brief's decisions.
+5. **Check each `Fix` finding against the code.** Merge duplicates that reviewers raised separately; a peer's rationale names its own matching finding. If you are convinced a finding is wrong although the reviewers agree, ask the user whether to fix or dismiss it. Add a dismissed finding to the brief's dismissed list and to the ledger with the reason `dismissed_by_user`. If a fix needs a decision the brief does not settle, ask the user and add the answer to the brief's decisions.
 6. **Round cap.** After round 3, if `Fix` is not empty, stop. Show the user the remaining findings and ask whether to run another round or hand over with them listed as not fixed.
 7. **Corrections.** Otherwise write the corrections for the next round. For each finding, give its location, the problem (evidence and impact), and the proposed fix, plus any answers from the user. Leave out findings that are not to be fixed.
 
@@ -102,7 +102,7 @@ Give the user only what matters now that the implementation is done:
 
 - **Changes.** What the change does and why, grouped by behavior and described as the final state. Build it from the implementer's summaries and the final code. Add one line on the checks that ran and any that could not, when that limits what was verified.
 - **Decisions.** The user's decisions, the implementer's assumptions that still hold in the final code, and the implementer's open questions for the human reviewer.
-- **Issues found and not fixed.** Each finding that survived step 5: location, the issue in one sentence, both reviewers' priorities, and why it was not fixed (the peer disputed it or asked for evidence, a reviewer rated it P3, it was not cross-checked, or the user dismissed it).
+- **Issues found and not fixed.** Each finding that survived step 5: location, the issue in one sentence, each reviewer's vote, and why it was not fixed (the median was a dispute, a request for evidence, or P3, it was not cross-checked, or the user dismissed it).
 - **Checks for you to run.** Only when there are any: commands the instruction files reserve for the user, each with the exact command, target account and environment, the expected state change, and how to verify it.
 
 End with one line saying the changes are uncommitted and ready to check in. Leave out the round history, findings fixed along the way, what /simplify changed, the file list, timelines, budgets, and transcripts.

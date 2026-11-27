@@ -11,32 +11,26 @@ $ErrorActionPreference = 'Stop'
 $reportScript = Join-Path $PSScriptRoot '..\..\archon-review\scripts\Get-ArchonRunReport.ps1'
 $report = & $reportScript -Transcript $Transcript -Workspace $Workspace | ConvertFrom-Json
 
-# A finding is fixed only when the peer confirms it and both reviewers rate it P0-P2. A peer
-# that confirms without assigning a priority accepts the proposed one.
-$actionable = @('P0', 'P1', 'P2')
+# A finding is fixed when its priority, the median of all reviewers' votes, is P0-P2.
 $fix = [Collections.Generic.List[object]]::new()
 $notFixed = [Collections.Generic.List[object]]::new()
 foreach ($finding in $report.Findings) {
-    $peerPriority = if ($finding.PeerPriority -and $finding.PeerPriority -cne 'unassigned') { $finding.PeerPriority }
-        elseif ($finding.Verdict -ceq 'confirmed') { $finding.ProposedPriority }
-    $reason = switch -CaseSensitive ($finding.Verdict) {
-        'confirmed' {
-            if ($finding.ProposedPriority -cin $actionable -and $peerPriority -cin $actionable) { $null } else { 'low_priority' }
-        }
-        'disputed' { 'peer_disputed' }
+    $reason = switch -CaseSensitive ($finding.Priority) {
+        { $_ -cin @('P0', 'P1', 'P2') } { $null; break }
+        'P3' { 'low_priority' }
+        'dispute' { 'peer_disputed' }
         'needs_evidence' { 'peer_needs_evidence' }
         default { 'not_cross_checked' }
     }
     $entry = [pscustomobject]@{
-        Id = "$($finding.Origin)/$($finding.Id)"
+        Id = $finding.Key
         Location = $finding.Location
         Evidence = $finding.Evidence
         Impact = $finding.Impact
         ProposedFix = $finding.ProposedFix
-        ProposedPriority = $finding.ProposedPriority
-        PeerPriority = $peerPriority
-        Verdict = $finding.Verdict
-        PeerRationale = $finding.PeerRationale
+        Priority = $finding.Priority
+        Votes = @($finding.Votes)
+        Assessments = @($finding.Assessments)
         Reason = $reason
     }
     if ($reason) { $notFixed.Add($entry) } else { $fix.Add($entry) }
