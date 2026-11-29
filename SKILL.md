@@ -1,30 +1,30 @@
 ---
 name: implement-ticket
-description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has archon-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains (at most 3 rounds), runs /simplify, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
+description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has archon-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains (at most 3 rounds), and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
 ---
 
 # Implement ticket
 
-Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the archon-review skill. This skill adds only the planning, the fix rule, the round loop, /simplify, and the handover. archon-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers".
+Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the archon-review skill. This skill adds only the planning, the fix rule, the round loop, and the handover. archon-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers".
 
 ## Ground rules
 
 - Never commit, check in, stash, shelve, push, or switch branches. Preserve unrelated uncommitted changes.
-- Code changes come from the implementer, through archon-review. This session edits code only through /simplify.
-- Run one Archon run at a time. Run each in the background and wait for its completion notice; do not poll.
+- Code changes come from the implementer, through archon-review.
+- Run one Archon run at a time. When completion notices are available, run each in the background and wait for its notice without polling. Otherwise use the available tools to wait for the same run to finish.
 - Never run commands the workspace's instruction files reserve for the user, such as commands that change accounts, spend currency, or consume entitlements. List them in the handover instead.
-- Keep a ledger of the brief, each round's transcript, and the findings not fixed, as JSON in your scratchpad directory, so it survives context compaction.
+- Keep a ledger of the brief, each round's transcript, and the findings not fixed, as JSON in a scratchpad or temporary directory outside the workspace, so it survives context compaction.
 
 ## 1. Understand the ticket
 
 1. Read the ticket. For a Jira key or link, read the issue and its comments with the Atlassian tools. Otherwise use the user's text.
 2. Resolve the workspace root as archon-review's "Run in the current project" step 1 describes.
-3. Read the workspace's instruction files (`AGENTS.md`, `CLAUDE.md`) and the task-specific guidance they point to. They constrain the plan.
+3. Read the workspace's instruction files (`AGENTS.md` and any provider-specific files) and the task-specific guidance they point to. They constrain the plan.
 
 ## 2. Plan and settle decisions
 
 1. Explore the code and write a short implementation plan: what changes where, and how it will be verified.
-2. List every decision the ticket, the code, and the instruction files do not settle, such as behavior, scope, error handling, user-visible text, or new error codes. Ask them with `AskUserQuestion`, recommended option first. Settle small gaps yourself and record them as assumptions in the plan.
+2. List every decision the ticket, the code, and the instruction files do not settle, such as behavior, scope, error handling, user-visible text, or new error codes. Ask the user about each one, with the recommended option first. Settle small gaps yourself and record them as assumptions in the plan.
 3. Show the plan, decisions, and assumptions, and wait for the user's approval. Do not start round 1 before it.
 4. Write the **brief**, which every round reuses unchanged except for the dismissed-findings list:
 
@@ -44,7 +44,7 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
 ## 3. Round loop
 
-Load archon-review with the Skill tool and follow its "Run in the current project" steps for every run: workspace, monitoring, one active run, and the transcript path. Do not give its per-run protocol to the user; this skill's handover replaces it.
+Read the archon-review skill and follow its "Run in the current project" steps for every run: workspace, monitoring, one active run, and the transcript path. Do not give its per-run protocol to the user; this skill's handover replaces it.
 
 `<archon-review dir>` is archon-review's base directory, the sibling `archon-review` folder of this skill's base directory (`<skill dir>`). Quote values as archon-review describes.
 
@@ -81,30 +81,19 @@ Then:
 6. **Round cap.** After round 3, if `Fix` is not empty, stop. Show the user the remaining findings and ask whether to run another round or hand over with them listed as not fixed.
 7. **Corrections.** Otherwise write the corrections for the next round. For each finding, give its location, the problem (evidence and impact), and the proposed fix, plus any answers from the user. Leave out findings that are not to be fixed.
 
-## 4. Simplify
-
-1. Run the `simplify` skill on the changed files. In a Plastic workspace, list the pending changes with `cm status` and give simplify that file list, because it otherwise looks for a git diff.
-2. If simplify changed only tests or comments, skip the review-only round. Tests are files the project treats as tests, such as files in its test folders or named as tests. In the handover's line on checks, say that the simplify edits were not reviewed. If simplify changed anything else, run one review-only round. It does not count toward the cap:
-
-   ```bash
-   pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' -Workspace '<root>' -ReviewPending -Feature '<brief>'
-   ```
-
-   Classify it as above and record its `NotFixed` findings. If `Fix` is not empty, show the findings and ask the user how to proceed instead of starting another loop. To fix them, continue from the latest implementer transcript.
-
-## 5. Re-check the findings not fixed
+## 4. Re-check the findings not fixed
 
 1. Merge duplicates across rounds.
 2. Drop findings that were obviously fixed: a later round fixed the same issue as a `Fix` finding, or a later implementer summary says it addressed it.
 3. Read the final code for each remaining finding. Drop those that no longer apply, and update the locations of the rest to the final code.
 
-## 6. Handover
+## 5. Handover
 
 Give the user only what matters now that the implementation is done:
 
 - **Changes.** What the change does and why, grouped by behavior and described as the final state. Build it from the implementer's summaries and the final code. Add one line on the checks that ran and any that could not, when that limits what was verified.
 - **Decisions.** The user's decisions, the implementer's assumptions that still hold in the final code, and the implementer's open questions for the human reviewer.
-- **Issues found and not fixed.** Each finding that survived step 5: location, the issue in one sentence, each reviewer's vote, and why it was not fixed (the median was a dispute, a request for evidence, or P3, it was not cross-checked, or the user dismissed it).
+- **Issues found and not fixed.** Each finding that survived section 4: location, the issue in one sentence, each reviewer's vote, and why it was not fixed (the median was a dispute, a request for evidence, or P3, it was not cross-checked, or the user dismissed it).
 - **Checks for you to run.** Only when there are any: commands the instruction files reserve for the user, each with the exact command, target account and environment, the expected state change, and how to verify it.
 
-End with one line saying the changes are uncommitted and ready to check in. Leave out the round history, findings fixed along the way, what /simplify changed, the file list, timelines, budgets, and transcripts.
+End with one line saying the changes are uncommitted and ready to check in. Leave out the round history, findings fixed along the way, the file list, timelines, budgets, and transcripts.
