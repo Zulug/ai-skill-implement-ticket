@@ -46,25 +46,27 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
 Load archon-review with the Skill tool and follow its "Run in the current project" steps for every run: workspace, monitoring, one active run, and the transcript path. Do not give its per-run protocol to the user; this skill's handover replaces it.
 
+`<archon-review dir>` is archon-review's base directory, the sibling `archon-review` folder of this skill's base directory (`<skill dir>`). Quote values as archon-review describes.
+
 - **Round 1** implements and reviews:
 
-  ```powershell
-  & 'C:\Users\User\.agents\skills\archon-review\Invoke-ArchonReview.ps1' -Workspace $root -Feature $brief
+  ```bash
+  pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' -Workspace '<root>' -Feature '<brief>'
   ```
 
 - **Rounds 2 and 3** have the same implementer session apply the corrections, then review:
 
-  ```powershell
-  & 'C:\Users\User\.agents\skills\archon-review\Invoke-ArchonReview.ps1' `
-    -Workspace $root -ContinueFrom $latestImplementerTranscript -Corrections $corrections -Feature $brief
+  ```bash
+  pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' \
+    -Workspace '<root>' -ContinueFrom '<latest implementer transcript>' -Corrections '<corrections>' -Feature '<brief>'
   ```
 
-  `$latestImplementerTranscript` is the transcript of the latest run that implemented or continued; a review-only run has no implementer.
+  The latest implementer transcript is the transcript of the latest run that implemented or continued; a review-only run has no implementer.
 
 After each run, classify its findings:
 
-```powershell
-& 'C:\Users\User\.agents\skills\implement-ticket\scripts\Get-RoundFindings.ps1' -Transcript $transcript -Workspace $root
+```bash
+pwsh -NoProfile -File '<skill dir>/scripts/Get-RoundFindings.ps1' -Transcript '<transcript>' -Workspace '<root>'
 ```
 
 `Fix` lists the findings whose `Priority` is P0–P2. That priority is the median of the reviewers' votes: the finder's proposed priority and each peer's verdict, with disputes and requests for evidence ranked below P3. `NotFixed` lists the rest with a `Reason`: `peer_disputed`, `peer_needs_evidence`, `low_priority` (the median is P3), or `not_cross_checked`.
@@ -84,8 +86,8 @@ Then:
 1. Run the `simplify` skill on the changed files. In a Plastic workspace, list the pending changes with `cm status` and give simplify that file list, because it otherwise looks for a git diff.
 2. If simplify changed any file, run one review-only round. It does not count toward the cap:
 
-   ```powershell
-   & 'C:\Users\User\.agents\skills\archon-review\Invoke-ArchonReview.ps1' -Workspace $root -ReviewPending -Feature $brief
+   ```bash
+   pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' -Workspace '<root>' -ReviewPending -Feature '<brief>'
    ```
 
    Classify it as above and record its `NotFixed` findings. If `Fix` is not empty, show the findings and ask the user how to proceed instead of starting another loop. To fix them, continue from the latest implementer transcript.
