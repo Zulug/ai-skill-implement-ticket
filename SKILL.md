@@ -84,7 +84,7 @@ Then:
 ## 4. Simplify
 
 1. Run the `simplify` skill on the changed files. In a Plastic workspace, list the pending changes with `cm status` and give simplify that file list, because it otherwise looks for a git diff.
-2. If simplify changed any file, run one review-only round. It does not count toward the cap:
+2. If simplify changed only tests or comments, skip the review-only round. Tests are files the project treats as tests, such as files in its test folders or named as tests. In the handover's line on checks, say that the simplify edits were not reviewed. If simplify changed anything else, run one review-only round. It does not count toward the cap:
 
    ```bash
    pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' -Workspace '<root>' -ReviewPending -Feature '<brief>'
