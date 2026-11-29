@@ -1,6 +1,6 @@
 ---
 name: implement-ticket
-description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has archon-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains (at most 3 rounds), and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
+description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has archon-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains, asks the user how to proceed when fixes stop making progress, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
 ---
 
 # Implement ticket
@@ -13,7 +13,7 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 - Code changes come from the implementer, through archon-review.
 - Run one Archon run at a time. When completion notices are available, run each in the background and wait for its notice without polling. Otherwise use the available tools to wait for the same run to finish.
 - Never run commands the workspace's instruction files reserve for the user, such as commands that change accounts, spend currency, or consume entitlements. List them in the handover instead.
-- Keep a ledger of the brief, each round's transcript, and the findings not fixed, as JSON in a scratchpad or temporary directory outside the workspace, so it survives context compaction.
+- Keep a ledger of the brief, each round's transcript and corrections, and the findings not fixed, as JSON in a scratchpad or temporary directory outside the workspace, so it survives context compaction.
 
 ## 1. Understand the ticket
 
@@ -54,7 +54,7 @@ Read the archon-review skill and follow its "Run in the current project" steps f
   pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' -Workspace '<root>' -Feature '<brief>'
   ```
 
-- **Rounds 2 and 3** have the same implementer session apply the corrections, then review:
+- **Later rounds** have the same implementer session apply the corrections, then review:
 
   ```bash
   pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' \
@@ -74,7 +74,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Get-RoundFindings.ps1' -Transcript '<
 Then:
 
 1. **Failure or lost evidence.** If the run failed, or `Problems` or `MissingReviewOutputs` show missing review or cross-check outputs, stop and tell the user. A missing verdict is not a clean review.
-2. **Blocked implementer.** If `Implementer.Status` is `blocked`, ask the user its `Questions` and rerun: round 1 with the answers added to the brief, a later round by continuing from the blocked run with the answers added to the corrections. A blocked run does not count as a round.
+2. **Blocked implementer.** If `Implementer.Status` is `blocked`, ask the user its `Questions` and rerun: round 1 with the answers added to the brief, a later round by continuing from the blocked run with the answers added to the corrections.
 3. **Record** every `NotFixed` finding in the ledger with its round.
 4. **Done?** If `Fix` is empty, leave the loop.
 5. **Check each `Fix` finding against the code.** Merge duplicates that reviewers raised separately; with more than two reviewers, a peer's rationale names its own matching finding. If you are convinced a finding is wrong although the reviewers agree, ask the user whether to fix or dismiss it. Add a dismissed finding to the brief's dismissed list and to the ledger with the reason `dismissed_by_user`. If a fix needs a decision the brief does not settle, ask the user and add the answer to the brief's decisions.
