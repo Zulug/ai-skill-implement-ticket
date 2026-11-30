@@ -1,24 +1,24 @@
 ---
 name: implement-ticket
-description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has archon-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains, asks the user how to proceed when fixes stop making progress, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
+description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has feature-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains, asks the user how to proceed when fixes stop making progress, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
 ---
 
 # Implement ticket
 
-Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the archon-review skill. This skill adds only the planning, the fix rule, the round loop, and the handover. archon-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers".
+Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the feature-review skill. This skill adds only the planning, the fix rule, the round loop, and the handover. feature-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers".
 
 ## Ground rules
 
 - Never commit, check in, stash, shelve, push, or switch branches. Preserve unrelated uncommitted changes.
-- Code changes come from the implementer, through archon-review.
-- Run one Archon run at a time. Reattach to the active run when its outcome is unknown.
+- Code changes come from the implementer, through feature-review.
+- Keep one active Feature Review run. Reattach to the active run when its outcome is unknown.
 - Never run commands the workspace's instruction files reserve for the user, such as commands that change accounts, spend currency, or consume entitlements. List them in the handover instead.
 - Keep a ledger of the brief, each round's transcript and corrections, and the findings not fixed, as JSON in a scratchpad or temporary directory outside the workspace, so it survives context compaction.
 
 ## 1. Understand the ticket
 
 1. Read the ticket. For a Jira key or link, read the issue and its comments with the Atlassian tools. Otherwise use the user's text.
-2. Resolve the workspace root as archon-review's "Run in the current project" step 1 describes.
+2. Resolve the workspace root as feature-review's "Run in the current project" step 1 describes.
 3. Read the workspace's instruction files (`AGENTS.md` and any provider-specific files) and the task-specific guidance they point to. They constrain the plan.
 
 ## 2. Plan and settle decisions
@@ -44,13 +44,11 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
 ## 3. Round loop
 
-Read the archon-review skill and follow its "Run in the current project" steps for every run: workspace, monitoring, one active run, and the transcript path. Do not give its per-run protocol to the user; this skill's handover replaces it.
+Read the feature-review skill and follow its "Run in the current project" steps for every run: workspace, monitoring, one active run, and the transcript path. Do not give its per-run protocol to the user; this skill's handover replaces it.
 
-`<archon-review dir>` is archon-review's base directory, the sibling `archon-review` folder of this skill's base directory (`<skill dir>`). Quote values as archon-review describes.
+Run `pwsh -NoProfile -File '<skill dir>/scripts/Get-FeatureReviewDirectory.ps1'` to resolve the sibling Feature Review checkout. Use that path for `<feature-review dir>` throughout the ticket.
 
 ### Reserve and launch a round
-
-If the installed Archon has no `Watch-ArchonRun.ps1`, keep the launcher commands below and omit `-RunId` and `-EvidenceRoot`. Use the ticket ledger to track the launcher session and transcript. Skip the round-state commands and use the findings report after the launcher exits.
 
 Save the path of a separate `round-state.json` next to the ticket ledger. Reuse that path on every round and after reconnecting. Save the brief and launch arguments in the ticket ledger. Reserve the first run before submitting the launcher command:
 
@@ -59,19 +57,19 @@ pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
   -Ledger '<round-state.json>' -Start -Workspace '<root>'
 ```
 
-This returns `Action`, `RunId`, `Workspace`, `EvidenceRoot`, and `Event`. Submit a launcher command only when `Action` is `launch`. Use the returned `RunId` and absolute `EvidenceRoot`. Save the host's task or shell session ID with the run in the ticket ledger when available. Keep the launcher output for diagnosing startup failures.
+This returns `Action`, `RunId`, `Workspace`, `EvidenceRoot`, and `Event`. Submit a launcher command only when `Action` is `launch`. Use the returned `RunId` and absolute `EvidenceRoot`. The ledger keeps its evidence root across reconnects and later rounds. Save the host's task or shell session ID with the run in the ticket ledger when available. Keep the launcher output for diagnosing startup failures.
 
 - **Round 1** implements and reviews:
 
   ```bash
-  pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' \
+  pwsh -NoProfile -File '<feature-review dir>/Invoke-FeatureReview.ps1' \
     -Workspace '<root>' -Feature '<brief>' -RunId '<run ID>' -EvidenceRoot '<evidence root>'
   ```
 
 - **Later rounds** have the same implementer session apply the corrections, then review:
 
   ```bash
-  pwsh -NoProfile -File '<archon-review dir>/Invoke-ArchonReview.ps1' \
+  pwsh -NoProfile -File '<feature-review dir>/Invoke-FeatureReview.ps1' \
     -Workspace '<root>' -ContinueFrom '<latest implementer transcript>' -Corrections '<corrections>' \
     -Feature '<brief>' -RunId '<run ID>' -EvidenceRoot '<evidence root>'
   ```
@@ -80,10 +78,10 @@ This returns `Action`, `RunId`, `Workspace`, `EvidenceRoot`, and `Event`. Submit
 
 ### Wait for the outcome
 
-Use the host's same-chat notification mechanism if it is available. In Claude Code, submit the launcher as a separate background task and use Monitor for the watcher command. Use the longest supported monitor deadline and reattach to the same run if it expires. Configure only the watcher as the notification source. See [Watch a run](../archon-review/SKILL.md#watch-a-run) for host limits.
+Use the host's same-chat notification mechanism if it is available. In Claude Code, submit the launcher as a separate background task and use Monitor for the watcher command. Use the longest supported monitor deadline and reattach to the same run if it expires. Configure only the watcher as the notification source. See "Watch a run" in the Feature Review skill for host limits.
 
 ```bash
-pwsh -NoProfile -File '<archon-review dir>/scripts/Watch-ArchonRun.ps1' \
+pwsh -NoProfile -File '<feature-review dir>/scripts/Watch-ReviewRun.ps1' \
   -RunId '<run ID>' -EvidenceRoot '<evidence root>'
 ```
 
@@ -92,7 +90,7 @@ On Codex Desktop, use a bounded watcher with `-TimeoutSeconds 55` when the tool 
 For on-demand progress or missed events, run:
 
 ```bash
-pwsh -NoProfile -File '<archon-review dir>/scripts/Get-ArchonRunStatus.ps1' \
+pwsh -NoProfile -File '<feature-review dir>/scripts/Get-ReviewRunStatus.ps1' \
   -RunId '<run ID>' -EvidenceRoot '<evidence root>'
 ```
 
@@ -107,7 +105,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
   -Ledger '<round-state.json>' -ReceiveEvent "$event_json"
 ```
 
-Classify findings using the event's transcript or the exact transcript from the legacy launcher:
+Classify findings using the event's PowerShell transcript.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Get-RoundFindings.ps1' -Transcript '<transcript>' -Workspace '<root>'

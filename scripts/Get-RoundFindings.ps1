@@ -1,5 +1,5 @@
-# Splits one archon-review round's findings into those the implementer must fix and those left
-# for the handover. The run data comes from archon-review's own report, so this script holds
+# Splits one feature-review round's findings into those the implementer must fix and those left
+# for the handover. The run data comes from feature-review's own report, so this script holds
 # only implement-ticket's fix rule.
 [CmdletBinding()]
 param(
@@ -8,7 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$reportScript = Join-Path $PSScriptRoot '..\..\archon-review\scripts\Get-ArchonRunReport.ps1'
+$reportScript = Join-Path (& (Join-Path $PSScriptRoot 'Get-FeatureReviewDirectory.ps1')) 'scripts/Get-ReviewRunReport.ps1'
 $report = & $reportScript -Transcript $Transcript -Workspace $Workspace | ConvertFrom-Json
 
 # Setups with more than two reviewers report each finding's median priority and every peer's

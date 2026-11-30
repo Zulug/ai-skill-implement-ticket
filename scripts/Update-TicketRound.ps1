@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Ledger,
     [Parameter(Mandatory, ParameterSetName = 'Start')][switch]$Start,
     [Parameter(Mandatory, ParameterSetName = 'Start')][string]$Workspace,
-    [Parameter(ParameterSetName = 'Start')][string]$EvidenceRoot = (Join-Path $HOME '.archon-review/runs'),
+    [Parameter(ParameterSetName = 'Start')][string]$EvidenceRoot = (Join-Path $HOME '.feature-review/runs'),
     [Parameter(Mandatory, ParameterSetName = 'Receive')][string]$ReceiveEvent,
     [Parameter(Mandatory, ParameterSetName = 'Advance')][string]$Advance
 )
@@ -53,7 +53,8 @@ try {
             Save-Round $round
             $action = 'launch'
         } elseif (![string]::Equals($round.Workspace, $root, $comparison) -or
-            ![string]::Equals($round.EvidenceRoot, $evidence, $comparison)) {
+            ($PSBoundParameters.ContainsKey('EvidenceRoot') -and
+                ![string]::Equals($round.EvidenceRoot, $evidence, $comparison))) {
             throw 'Use the workspace and evidence root already saved in the ticket ledger.'
         }
     } elseif (!$round) {
@@ -66,18 +67,18 @@ try {
             if ($event.EventId -cne "$($round.RunId)/terminal" -or
                 $event.Type -cnotin @('findings_ready', 'implementer_blocked', 'failed') -or
                 ![string]::Equals($event.Transcript, $transcript, $comparison) -or ![IO.File]::Exists($transcript)) {
-                throw 'The Archon event does not match the active round or its transcript is missing.'
+                throw 'The review event does not match the active round or its transcript is missing.'
             }
             if (!$round.Event) {
                 $terminal = [IO.File]::ReadAllText((Join-Path $runDirectory 'terminal.json')) | ConvertFrom-Json -AsHashtable
                 if ($terminal.RunId -cne $event.RunId -or $terminal.EventId -cne $event.EventId -or
                     $terminal.Type -cne $event.Type -or ![string]::Equals($terminal.Transcript, $transcript, $comparison)) {
-                    throw 'The Archon event differs from the outcome saved in the evidence directory.'
+                    throw 'The review event differs from the outcome saved in the evidence directory.'
                 }
                 $round.Event = $terminal
                 Save-Round $round
             } elseif ($event.Type -cne $round.Event.Type) {
-                throw 'The Archon event type differs from the recorded outcome.'
+                throw 'The review event type differs from the recorded outcome.'
             }
             $action = 'handle'
         }

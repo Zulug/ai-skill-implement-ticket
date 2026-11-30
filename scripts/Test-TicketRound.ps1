@@ -5,10 +5,10 @@ param()
 $ErrorActionPreference = 'Stop'
 $ticketRound = Join-Path $PSScriptRoot 'Update-TicketRound.ps1'
 $findings = Join-Path $PSScriptRoot 'Get-RoundFindings.ps1'
-$archonScripts = Join-Path $PSScriptRoot '../../archon-review/scripts'
-. (Join-Path $archonScripts 'ArchonRun.ps1')
-$watch = Join-Path $archonScripts 'Watch-ArchonRun.ps1'
-$status = Join-Path $archonScripts 'Get-ArchonRunStatus.ps1'
+$reviewScripts = Join-Path (& (Join-Path $PSScriptRoot 'Get-FeatureReviewDirectory.ps1')) 'scripts'
+. (Join-Path $reviewScripts 'ReviewRun.ps1')
+$watch = Join-Path $reviewScripts 'Watch-ReviewRun.ps1'
+$status = Join-Path $reviewScripts 'Get-ReviewRunStatus.ps1'
 $workspace = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
 $fixture = Join-Path $tempRoot "implement-ticket-test-$([guid]::NewGuid())"
@@ -28,12 +28,15 @@ try {
     Assert-True ($first.Action -ceq 'launch' -and $first.RunId -ceq $reconnect.RunId -and
         $reconnect.Action -ceq 'none' -and $repeatedStart.Action -ceq 'none' -and $repeatedStart.RunId -ceq $first.RunId) `
         'Reconnecting or reserving twice changed the active run.'
+    $implicitStart = & $ticketRound -Ledger $ledger -Start -Workspace $workspace | ConvertFrom-Json
+    Assert-True ($implicitStart.Action -ceq 'none' -and $implicitStart.RunId -ceq $first.RunId -and
+        $implicitStart.EvidenceRoot -ceq $first.EvidenceRoot) 'Reconnecting without an explicit root lost the saved evidence root.'
 
-    $run = Get-ArchonRunPaths $first.RunId $first.EvidenceRoot
-    $lease = Start-ArchonRun $run $launch
+    $run = Get-ReviewRunPaths $first.RunId $first.EvidenceRoot
+    $lease = Start-ReviewRun $run $launch
     try {
-        Write-ArchonRunStart $run $launch
-        Write-ArchonRunRecord $run 'node_start' @{ step = 'implement' }
+        Write-ReviewRunStart $run $launch
+        Write-ReviewRunRecord $run 'node_start' @{ step = 'implement' }
         Assert-True ($null -eq (& $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 1)) `
             'The bounded watcher woke for routine progress.'
         $progress = & $status -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
@@ -44,7 +47,7 @@ try {
         } | ConvertTo-Json -Compress
         $rejected = $false
         try { $null = & $ticketRound -Ledger $ledger -ReceiveEvent $premature } catch { $rejected = $true }
-        Assert-True $rejected 'The ticket accepted an event before Archon published it.'
+        Assert-True $rejected 'The ticket accepted an event before Feature Review published it.'
         $unhandled = & $ticketRound -Ledger $ledger -Advance "$($first.RunId)/terminal" | ConvertFrom-Json
         Assert-True ($unhandled.Action -ceq 'none' -and $unhandled.RunId -ceq $first.RunId) 'The ticket advanced before its outcome.'
 
@@ -57,9 +60,9 @@ try {
             cross_check_b = @{ assessments = @(@{ peer_id = 'A1'; verdict = 'confirmed'; priority = 'P1'; rationale = 'Confirmed' }) }
         }
         foreach ($step in $outputs.Keys) {
-            Write-ArchonRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step] }
+            Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step] }
         }
-        Write-ArchonRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
+        Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
     } finally {
         $lease.Dispose()
     }
@@ -92,18 +95,18 @@ try {
         'A late notification replaced the next run.'
 
     foreach ($outcome in 'implementer_blocked', 'failed') {
-        $run = Get-ArchonRunPaths $next.RunId $next.EvidenceRoot
-        $lease = Start-ArchonRun $run $launch
+        $run = Get-ReviewRunPaths $next.RunId $next.EvidenceRoot
+        $lease = Start-ReviewRun $run $launch
         try {
-            Write-ArchonRunStart $run $launch
+            Write-ReviewRunStart $run $launch
             if ($outcome -eq 'implementer_blocked') {
-                Write-ArchonRunRecord $run 'node_complete' @{
+                Write-ReviewRunRecord $run 'node_complete' @{
                     step = 'implement'
                     output = @{ status = 'blocked'; summary = 'Fixture blocked'; assumptions = @(); questions = @('Which option?') }
                 }
-                Write-ArchonRunRecord $run 'workflow_complete' @{ status = 'blocked' } -Durable
+                Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'blocked' } -Durable
             } else {
-                Write-ArchonRunFailure $run $launch 'Fixture provider failure.'
+                Write-ReviewRunFailure $run $launch 'Fixture provider failure.'
             }
         } finally {
             $lease.Dispose()
