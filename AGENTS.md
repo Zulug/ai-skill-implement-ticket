@@ -4,6 +4,7 @@ This repository contains the implement-ticket skill. It plans a ticket, uses arc
 
 - [SKILL.md](SKILL.md) defines the workflow run by the coordinating agent.
 - [scripts/Get-RoundFindings.ps1](scripts/Get-RoundFindings.ps1) classifies one round's findings into `Fix` and `NotFixed` using the fix rule.
+- [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs and records the active run's terminal event.
 
 ## Dogfooding
 
@@ -13,7 +14,7 @@ Dogfooding runs use the installed copies in `C:\Users\User\.agents\skills\implem
 
 ## PowerShell compatibility
 
-Keep `scripts/Get-RoundFindings.ps1` compatible with PowerShell 7.3 or later, the launcher's minimum. The coordinating session runs it in `pwsh`, and it runs archon-review's `scripts/Get-ArchonRunReport.ps1` in the same process.
+Keep scripts compatible with PowerShell 7.3 or later, the launcher's minimum. The coordinating session runs them in `pwsh`. `Get-RoundFindings.ps1` runs archon-review's `scripts/Get-ArchonRunReport.ps1` in the same process.
 
 ## Report contract with archon-review
 
@@ -27,9 +28,10 @@ Changes to the report contract or fix rule need a matching change in archon-revi
 
 ## Verification and workspace rules
 
-There is no test suite. Use these checks for the files you change.
+Use these checks for the files you change.
 
 - Parse every changed `.ps1` with `[System.Management.Automation.Language.Parser]::ParseFile` under `pwsh` and check the parse errors.
+- Run `pwsh -NoProfile -File scripts/Test-TicketRound.ps1` when changing round coordination. It uses local fixtures and the sibling Archon watcher.
 - If useful, run `scripts/Get-RoundFindings.ps1` read-only with an existing archon-review run's `-Transcript` and the original `-Workspace`. Transcripts of runs against a dev clone are in `C:\Users\User\.archon\workspaces\_folder\<folder name>\logs\*.jsonl`. Their workspace is `C:\Develop\<folder name>`.
 
 Agents leave paid checks to the user. No agent may start Archon runs, invoke `Invoke-ArchonReview.ps1` from either copy, run archon-review's `scripts/Resume-*.ps1` runners, or use a provider CLI. List any applicable checks in your response for the user to run.
