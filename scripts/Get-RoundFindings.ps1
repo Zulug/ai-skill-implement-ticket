@@ -4,11 +4,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Transcript,
-    [Parameter(Mandatory)][string]$Workspace
+    [Parameter(Mandatory)][string]$Workspace,
+    [string]$FeatureReviewDirectory = (& (Join-Path $PSScriptRoot 'Get-FeatureReviewDirectory.ps1'))
 )
 
 $ErrorActionPreference = 'Stop'
-$reportScript = Join-Path (& (Join-Path $PSScriptRoot 'Get-FeatureReviewDirectory.ps1')) 'scripts/Get-ReviewRunReport.ps1'
+$reportScript = Join-Path $FeatureReviewDirectory 'scripts/Get-ReviewRunReport.ps1'
 $report = & $reportScript -Transcript $Transcript -Workspace $Workspace | ConvertFrom-Json
 
 # Setups with more than two reviewers report each finding's median priority and every peer's
@@ -49,7 +50,8 @@ function ConvertTo-MedianFinding($Finding) {
 # A finding is fixed when its priority, the median of all reviewers' votes, is P0-P2.
 $fix = [Collections.Generic.List[object]]::new()
 $notFixed = [Collections.Generic.List[object]]::new()
-foreach ($finding in @($report.Findings | ForEach-Object { ConvertTo-MedianFinding $_ })) {
+foreach ($source in $report.Findings) {
+    $finding = ConvertTo-MedianFinding $source
     $reason = switch -CaseSensitive ($finding.Priority) {
         { $_ -cin @('P0', 'P1', 'P2') } { $null; break }
         'P3' { 'low_priority' }
