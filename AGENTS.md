@@ -31,8 +31,6 @@ Use these checks for the files you change.
 - Parse every changed `.ps1` with `[System.Management.Automation.Language.Parser]::ParseFile` under `pwsh` and check the parse errors.
 - Run `pwsh -NoProfile -File scripts/Test-TicketRound.ps1` when changing round coordination. It uses local fixtures and a fake provider CLI.
 
-Agents leave paid checks to the user. List any applicable checks in your response for the user to run.
-
 For a user-authorized dogfooding run, use the installed feature-review skill for every round. The user can authorize the run through a skill invocation or a request in an existing session.
 
 Preserve unrelated edits. Never commit, push, stash, create or switch branches, or change the base revision.
