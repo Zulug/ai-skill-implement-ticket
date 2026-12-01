@@ -6,6 +6,10 @@ This repository contains the implement-ticket skill. It plans a ticket, uses fea
 - [scripts/Get-RoundFindings.ps1](scripts/Get-RoundFindings.ps1) classifies one round's findings into `Fix` and `NotFixed` using the fix rule.
 - [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs and records the active run's terminal event.
 
+## README
+
+[README.md](README.md) holds the requirements and the flow. Reflect every change to this repository there. Agents can decide the details marked [ID] (implementation detail) and [D] (debug). The requirements and the rest of the flow change only at the user's request or by the user's decision.
+
 ## Dogfooding
 
 Use the existing development checkout under `C:\Develop`, beside the Feature Review checkout. Keep both existing folder names. The resolver also supports new Feature Review checkouts beside implement-ticket.
