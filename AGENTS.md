@@ -2,9 +2,9 @@
 
 This repository contains the implement-ticket skill. It plans a ticket, uses feature-review to implement and review it, and hands over the uncommitted changes for human review.
 
-- [SKILL.md](SKILL.md) defines the workflow run by the coordinating agent.
-- [scripts/Get-RoundFindings.ps1](scripts/Get-RoundFindings.ps1) classifies one round's findings into `Fix` and `NotFixed` using the fix rule.
-- [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs and records the active run's terminal event.
+- [SKILL.md](SKILL.md) defines the workflow of the coordinator and the worker.
+- [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs and records each run's result.
+- [scripts/Send-SessionMessage.ps1](scripts/Send-SessionMessage.ps1) starts or resumes a provider CLI session in its own process, for hosts without subagents.
 
 ## README
 
@@ -12,35 +12,28 @@ This repository contains the implement-ticket skill. It plans a ticket, uses fea
 
 ## Dogfooding
 
-Use the existing development checkout under `C:\Develop`, beside the Feature Review checkout. Keep both existing folder names. The resolver also supports new Feature Review checkouts beside implement-ticket.
+Runs and tests use the skills installed in the host's skill folder and find them by name. A test runner installs the copies under test there before it starts the agent. Nothing resolves a development checkout by its location.
 
-Dogfooding runs use the existing installed checkouts under `C:\Users\User\.agents\skills`. Claude Code accesses them through the links in `C:\Users\User\.claude\skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
+Use the existing development checkout under `C:\Develop`. Dogfooding runs use the existing installed checkouts under `C:\Users\User\.agents\skills`. Claude Code accesses them through the links in `C:\Users\User\.claude\skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
 
 ## PowerShell compatibility
 
-Keep scripts compatible with PowerShell 7.3 or later, the launcher's minimum. The coordinating session runs them in `pwsh`. `Get-RoundFindings.ps1` runs feature-review's `scripts/Get-ReviewRunReport.ps1` in the same process.
+Keep scripts compatible with PowerShell 7.3 or later. The coordinating session runs them in `pwsh`.
 
-## Report contract with feature-review
+## Contract with feature-review
 
-`scripts/Get-RoundFindings.ps1` consumes JSON from feature-review's `scripts/Get-ReviewRunReport.ps1`. It reads `RunId`, `Completed`, `Transcript`, `Problems`, `MissingReviewOutputs`, `Implementer`, and `Findings`. The whole `Implementer` object is part of the contract and passes through unchanged. The round loop uses `Status` and `Questions`. The handover uses `Summary`, `Assumptions`, and `Questions`.
-
-For each finding in the current two-reviewer report, the consumer reads `Origin`, `AssessedBy`, `Id`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `ProposedPriority`, `Verdict`, `PeerPriority`, and `PeerRationale`. The consumer also accepts findings with a precomputed `Priority`. For that shape it reads `Key`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `Priority`, `Votes`, and `Assessments`.
-
-The fix rule is defined under "Priority of a finding" in feature-review's `docs/multi-reviewer-design.md`, and implemented in `scripts/Get-RoundFindings.ps1` and `SKILL.md`: a finding is fixed when the median of its votes is P0–P2.
-
-Changes to the report contract or fix rule need a matching change in feature-review. Agents in a pipeline run edit only this workspace. If your change affects the report contract or fix rule, name the matching feature-review change in your summary or questions. The user makes it in a separate run in the feature-review repository.
+implement-ticket uses feature-review only through the skill and the result its `SKILL.md` defines. It never runs feature-review's scripts or reads its run files. The fix rule is implement-ticket's own: fix a finding when its `Priority`, the median of the reviewers' votes, is P0–P2.
 
 ## Verification and workspace rules
 
 Use these checks for the files you change.
 
 - Parse every changed `.ps1` with `[System.Management.Automation.Language.Parser]::ParseFile` under `pwsh` and check the parse errors.
-- Run `pwsh -NoProfile -File scripts/Test-TicketRound.ps1` when changing round coordination. It uses local fixtures and the sibling Feature Review watcher.
-- If useful, run `scripts/Get-RoundFindings.ps1` read-only with a Feature Review PowerShell transcript and its original workspace. New runs save transcripts under `$HOME/.feature-review/runs`.
+- Run `pwsh -NoProfile -File scripts/Test-TicketRound.ps1` when changing round coordination. It uses local fixtures and a fake provider CLI.
 
 Agents leave paid checks to the user. List any applicable checks in your response for the user to run.
 
-For a user-authorized dogfooding run, use the installed Feature Review launcher for every round. The user can authorize the run through a skill invocation or a request in an existing session.
+For a user-authorized dogfooding run, use the installed feature-review skill for every round. The user can authorize the run through a skill invocation or a request in an existing session.
 
 Preserve unrelated edits. Never commit, push, stash, create or switch branches, or change the base revision.
 

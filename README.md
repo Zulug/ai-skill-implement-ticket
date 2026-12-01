@@ -33,6 +33,7 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
    * [ID] save the worker session ID with [3]
    * end the turn; the worker's result resumes the session
 * on the worker's result:
+   * [ID] record it with [3] `Update-TicketRound.ps1 -Complete`; ignore a stale result
    * failed → stop and report the cause
    * implementer blocked → ask the user, add the answers to the brief or corrections, run the next round
    * [D] show every finding in detail; release shows one progress line
@@ -55,31 +56,36 @@ Loads only the feature-review skill. The coordinator's dispatch message tells it
 * output: feature-review's result, delivered to [1]
 * flow:
    * run the feature-review skill with the run ID: implement the brief, or continue with the corrections
-   * return the result to [1] as an event: the subagent result where the host delivers it to the parent, otherwise by resuming the parent session
+   * return the result to [1] as an event: the subagent result where the host delivers it to the parent, otherwise by resuming the parent session with [4]
    * wait for the next round's message
+* [ID] on hosts without subagents, [1] starts and resumes the worker with [4]
 
 ### [3] [ID] Update-TicketRound.ps1 - pwsh script (round ledger)
 
 * [ID] keeps `round-state.json` under a lock: one active run at a time
-* [ID] `-Start` reserves the first run ID; `-Advance <event ID>` reserves the next one
+* [ID] `-Start` reserves the first run ID; `-Advance <run ID>` reserves the next one after a result
+* [ID] the next run continues from the last run that did not fail; after a failure only with `-AfterFailure`
 * [ID] saves the worker session ID
-* [ID] accepts the active run's terminal event and ignores stale ones
+* [ID] `-Complete` records the active run's result and marks others stale
+
+### [4] [ID] Send-SessionMessage.ps1 - pwsh script
+
+* [ID] starts or resumes a provider CLI session with a message in its own process
+* [ID] returns the session ID at once; never waits for the session's turn
 
 ## Records
 
 | Record | Mark | Why |
 |---|---|---|
-| `round-state.json` | [ID] | Run IDs, worker session, terminal event. Reattach after a disconnect without a second launch. |
+| `round-state.json` | [ID] | Run ID, continuation run, worker session, result status. Reattach after a disconnect without a second launch. |
+| `result-<run ID>.json` | [ID] | The worker's result on hosts without subagents, passed to [4]. |
+| `worker.jsonl` | [D] | The worker session's output on hosts without subagents. |
 | Ticket ledger: brief, decisions, dismissed and open findings, corrections | Flow | User-driven state that survives context compaction. |
 | Ticket ledger: per-round findings, timings, token counts | [D] | Recoverable from feature-review's run records. Writing them costs output tokens. |
 
 ## Status
 
-The code does not match this README yet:
+The code matches this README. Not yet verified with real sessions:
 
-- `Get-FeatureReviewDirectory.ps1` also accepts a Feature Review checkout beside implement-ticket.
-- `Invoke-TicketRound.ps1` and `Get-RoundFindings.ps1` run feature-review's launcher, watcher, status, and report scripts directly.
-- `Get-RoundFindings.ps1` computes the median priority. feature-review should report it.
-- The coordinator merges duplicates and re-checks earlier findings against the final code. feature-review should do both.
-- On Codex, the worker waits with repeated 55-second attaches, which is polling.
-- There is no release or debug mode.
+- On Codex, starting the worker and returning its result through `codex exec resume`, including while the Desktop app has the coordinator session open, and whether the user's Codex configuration lets the worker run `pwsh` and the provider CLIs.
+- In Claude Code, the feature-review wait with Monitor inside a background subagent.

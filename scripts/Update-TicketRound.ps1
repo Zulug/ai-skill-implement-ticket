@@ -1,22 +1,20 @@
 #Requires -Version 7.3
+# The round ledger: one active Feature Review run per ticket. A run ID is reserved before the worker
+# starts it, so a reconnect attaches to the same run instead of starting a second one.
 [CmdletBinding(DefaultParameterSetName = 'Get')]
 param(
     [Parameter(Mandatory)][string]$Ledger,
     [Parameter(Mandatory, ParameterSetName = 'Start')][switch]$Start,
     [Parameter(Mandatory, ParameterSetName = 'Start')][string]$Workspace,
-    [Parameter(ParameterSetName = 'Start')][string]$EvidenceRoot = (Join-Path $HOME '.feature-review/runs'),
-    [Parameter(ParameterSetName = 'Start')][string]$FeatureReviewDirectory,
-    [Parameter(Mandatory, ParameterSetName = 'Claim')][string]$ClaimLaunch,
-    [Parameter(Mandatory, ParameterSetName = 'LaunchFailure')][string]$FailLaunch,
-    [Parameter(Mandatory, ParameterSetName = 'LaunchFailure')][string]$ClaimId,
-    [Parameter(Mandatory, ParameterSetName = 'LaunchFailure')][string]$FailurePath,
-    [Parameter(Mandatory, ParameterSetName = 'LaunchFailure')][string]$FailureError,
     [Parameter(Mandatory, ParameterSetName = 'Session')][string]$SessionRunId,
     [Parameter(Mandatory, ParameterSetName = 'Session')][string]$SubagentSessionId,
     [Parameter(ParameterSetName = 'Session')][string]$PreviousSessionId,
-    [Parameter(Mandatory, ParameterSetName = 'Receive')][string]$ReceiveEvent,
+    [Parameter(Mandatory, ParameterSetName = 'Complete')][string]$Complete,
+    [Parameter(Mandatory, ParameterSetName = 'Complete')]
+    [ValidateSet('findings_ready', 'implementer_blocked', 'failed')][string]$Status,
     [Parameter(Mandatory, ParameterSetName = 'Advance')][string]$Advance,
-    [Parameter(Mandatory, ParameterSetName = 'Retry')][string]$RetryLaunch
+    # Reserve the next run after a failed one. Use it only after the user decided how to proceed.
+    [Parameter(ParameterSetName = 'Advance')][switch]$AfterFailure
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,121 +55,56 @@ try {
     $action = 'none'
     if ($Start) {
         $root = (Get-Item -LiteralPath $Workspace).FullName
-        $evidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceRoot)
-        $review = if ($FeatureReviewDirectory) { (Get-Item -LiteralPath $FeatureReviewDirectory).FullName }
         if (!$round) {
             $round = @{
                 RunId = [guid]::NewGuid().ToString('D')
                 Workspace = $root
-                EvidenceRoot = $evidence
-                FeatureReviewDirectory = $review
                 ReservedAt = [DateTimeOffset]::UtcNow.ToString('o')
-                Event = $null
+                ContinueFrom = $null
+                Status = $null
             }
             Save-Round $round
             $action = 'launch'
-        } elseif (![string]::Equals($round.Workspace, $root, $comparison) -or
-            ($PSBoundParameters.ContainsKey('EvidenceRoot') -and
-                ![string]::Equals($round.EvidenceRoot, $evidence, $comparison)) -or
-            ($review -and ![string]::Equals($round.FeatureReviewDirectory, $review, $comparison))) {
-            throw "Use the workspace, evidence root, and Feature Review directory saved in the ticket ledger: $path"
+        } elseif (![string]::Equals($round.Workspace, $root, $comparison)) {
+            throw "Use the workspace saved in the ticket ledger: $path"
         }
     } elseif (!$round) {
         throw "Reserve the first round with -Start before using this ledger: $path"
-    } elseif ($ClaimLaunch) {
-        $runDirectory = Join-Path $round.EvidenceRoot $round.RunId
-        $coordinationDirectory = Join-Path $round.EvidenceRoot "$($round.RunId).coordination"
-        if ($ClaimLaunch -ceq $round.RunId -and !$round.LaunchClaimedAt -and !$round.LaunchFailure -and !$round.Event -and
-            ![IO.Directory]::Exists($runDirectory) -and ![IO.Directory]::Exists($coordinationDirectory)) {
-            $evidence = $round.EvidenceRoot
-            try {
-                $relative = [IO.Path]::GetRelativePath($round.Workspace, $evidence)
-                if (![IO.Path]::IsPathRooted($relative) -and $relative -ne '..' -and
-                    !$relative.StartsWith("..$([IO.Path]::DirectorySeparatorChar)", [StringComparison]::Ordinal)) {
-                    throw 'Use an evidence root outside the workspace.'
-                }
-                [void][IO.Directory]::CreateDirectory($evidence)
-                $probe = Join-Path $evidence ".ticket-write-$([guid]::NewGuid())"
-                [IO.FileStream]::new($probe, 'CreateNew', 'Write', 'None', 1, 'DeleteOnClose').Dispose()
-            } catch {
-                $round.LaunchFailure = @{ Path = $evidence; Error = $_.Exception.Message }
-            }
-            if (!$round.LaunchFailure) {
-                $round.LaunchClaimedAt = [DateTimeOffset]::UtcNow.ToString('o')
-                $round.LaunchClaimId = [guid]::NewGuid().ToString('D')
-                $action = 'claimed'
-            }
-            Save-Round $round
-        }
-    } elseif ($FailLaunch) {
-        if ($FailLaunch -ceq $round.RunId -and $ClaimId -ceq $round.LaunchClaimId -and !$round.LaunchFailure -and
-            !$round.Event -and ![IO.File]::Exists((Join-Path $round.EvidenceRoot "$($round.RunId)/launch.json"))) {
-            $round.LaunchFailure = @{ Path = $FailurePath; Error = $FailureError }
-            Save-Round $round
-        }
     } elseif ($SessionRunId) {
         if ($SessionRunId -ceq $round.RunId -and $round.SubagentSessionId -cne $SubagentSessionId) {
             if ([string]$round.SubagentSessionId -cne $PreviousSessionId) {
-                throw "The subagent session changed. Read the current ticket ledger: $path"
+                throw "The worker session changed. Read the current ticket ledger: $path"
             }
             $round.SubagentSessionId = $SubagentSessionId
             Save-Round $round
         }
-    } elseif ($ReceiveEvent) {
-        $event = ConvertFrom-Json -InputObject $ReceiveEvent -AsHashtable
-        if ($event.RunId -ceq $round.RunId) {
-            $runDirectory = Join-Path $round.EvidenceRoot $round.RunId
-            $transcript = Join-Path $runDirectory 'transcript.jsonl'
-            $terminalFile = Join-Path $runDirectory 'terminal.json'
-            if ($event.EventId -cne "$($round.RunId)/terminal" -or
-                $event.Type -cnotin @('findings_ready', 'implementer_blocked', 'failed') -or
-                ![string]::Equals($event.Transcript, $transcript, $comparison)) {
-                throw "The review event does not match the active round. Expected terminal event: $terminalFile"
-            }
-            if (![IO.File]::Exists($transcript)) { throw "The review transcript is missing: $transcript" }
-            if (!$round.Event) {
-                $terminal = [IO.File]::ReadAllText($terminalFile) | ConvertFrom-Json -AsHashtable
-                if ($terminal.RunId -cne $event.RunId -or $terminal.EventId -cne $event.EventId -or
-                    $terminal.Type -cne $event.Type -or ![string]::Equals($terminal.Transcript, $transcript, $comparison)) {
-                    throw "The review event differs from the outcome saved at $terminalFile"
-                }
-                $round.Event = $terminal
-                $round.TerminalReceivedAt = [DateTimeOffset]::UtcNow.ToString('o')
-                Save-Round $round
-            } elseif ($event.Type -cne $round.Event.Type) {
-                throw "The review event type differs from the outcome recorded in $path"
-            }
+    } elseif ($Complete) {
+        if ($Complete -cne $round.RunId) {
+            $action = 'stale'
+        } elseif (!$round.Status) {
+            $round.Status = $Status
+            $round.CompletedAt = [DateTimeOffset]::UtcNow.ToString('o')
+            Save-Round $round
             $action = 'handle'
+        } elseif ($round.Status -ceq $Status) {
+            # A repeated delivery of the same result.
+            $action = 'handle'
+        } else {
+            throw "Run $Complete already ended with status $($round.Status). Read the ticket ledger: $path"
         }
-    } elseif (($Advance -and $Advance -ceq $round.Event.EventId) -or ($RetryLaunch -and $RetryLaunch -ceq $round.RunId)) {
-        if ($RetryLaunch) {
-            $runDirectory = Join-Path $round.EvidenceRoot $round.RunId
-            $coordinationDirectory = Join-Path $round.EvidenceRoot "$($round.RunId).coordination"
-            # Only these setup paths record failures before the launcher call.
-            $setupPath = if ($round.LaunchClaimedAt) { $coordinationDirectory } else { $round.EvidenceRoot }
-            if (!$round.LaunchFailure -or ![string]::Equals($round.LaunchFailure.Path, $setupPath, $comparison) -or
-                $round.Event -or [IO.Directory]::Exists($runDirectory)) {
-                throw "A retry requires a recorded setup failure before the launcher call. Inspect the active run in $path"
-            }
-            $round.RetriedLaunches += @(@{
-                RunId = $round.RunId
-                LaunchClaimedAt = $round.LaunchClaimedAt
-                LaunchFailure = $round.LaunchFailure
-                EvidenceDirectory = $runDirectory
-                LaunchRecord = Join-Path $runDirectory 'launch.json'
-                LauncherLog = Join-Path $coordinationDirectory 'launcher.log'
-                LauncherExit = Join-Path $coordinationDirectory 'launcher-exit.json'
-            })
-        } elseif ($round.Event.Type -eq 'failed') {
-            throw "A failed round requires user attention. Transcript: $($round.Event.Transcript)"
+    } elseif ($Advance) {
+        if ($Advance -cne $round.RunId -or !$round.Status) {
+            throw "Advance only from the active run after its result. Active run: $($round.RunId). Read the ticket ledger: $path"
         }
+        if ($round.Status -ceq 'failed' -and !$AfterFailure) {
+            throw "Run $Advance failed and needs the user's decision before another run."
+        }
+        # The next run continues the implementer session of the last run that did not fail.
+        if ($round.Status -cne 'failed') { $round.ContinueFrom = $round.RunId }
         $round.RunId = [guid]::NewGuid().ToString('D')
         $round.ReservedAt = [DateTimeOffset]::UtcNow.ToString('o')
-        $round.LaunchClaimedAt = $null
-        $round.LaunchClaimId = $null
-        $round.LaunchFailure = $null
-        $round.TerminalReceivedAt = $null
-        $round.Event = $null
+        $round.Status = $null
+        $round.CompletedAt = $null
         Save-Round $round
         $action = 'launch'
     }
@@ -180,17 +113,12 @@ try {
         Action = $action
         RunId = $round.RunId
         Workspace = $round.Workspace
-        EvidenceRoot = $round.EvidenceRoot
-        FeatureReviewDirectory = $round.FeatureReviewDirectory
+        ContinueFrom = $round.ContinueFrom
         SubagentSessionId = $round.SubagentSessionId
+        Status = $round.Status
         ReservedAt = $round.ReservedAt
-        LaunchClaimedAt = $round.LaunchClaimedAt
-        LaunchClaimId = if ($action -ceq 'claimed') { $round.LaunchClaimId }
-        LaunchFailure = $round.LaunchFailure
-        RetriedLaunches = $round.RetriedLaunches
-        TerminalReceivedAt = $round.TerminalReceivedAt
-        Event = $round.Event
-    } | ConvertTo-Json -Depth 8 -Compress
+        CompletedAt = $round.CompletedAt
+    } | ConvertTo-Json -Compress
 } finally {
     if ($locked) { $lock.ReleaseMutex() }
     $lock.Dispose()
