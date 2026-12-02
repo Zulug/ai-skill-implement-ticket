@@ -40,6 +40,9 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
    Findings the user dismissed (do not raise again):
    <none yet>
+
+   Missing permissions:
+   If the sandbox or a permission rule blocks a command the plan needs, stop. Examples are a restore, build, or test that needs network access, writes outside the workspace, or a local socket. Return status blocked with one question that names the command, the error, and the permission it needs. Do not work around the denial.
    ```
 
 ## 3. Round loop
@@ -107,7 +110,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
 Save both finding lists and the transcript in the ledger. Present every cross-checked finding in progress, including confirmed findings below the fix threshold, disputes, and requests for evidence. Include the location, evidence, impact, proposed fix, disposition, and all source IDs and votes. Group genuine duplicates by the underlying issue and retain each source's assessment and classification. Show available unassessed findings with their reason. Present the findings as progress separately from any questions that need a user decision.
 
 1. **Failure or lost evidence.** Stop if the event is `failed`, the helper returns `launch_failed` or `missing_evidence`, or the report shows incomplete review evidence. Mark any available findings from that round as partial. Give the failure message, relevant problems, missing steps or files, and exact paths to inspect. Use the terminal event and launcher log if the report is unavailable. Give the next action the evidence supports.
-2. **Blocked implementer.** If `Implementer.Status` is `blocked`, give its summary, exact transcript path, and questions for the user. Save the answers and reserve the retry as described below. For round 1, add the answers to the brief. For a later round, continue from the blocked run and add the answers to the corrections.
+2. **Blocked implementer.** If `Implementer.Status` is `blocked`, give its summary, exact transcript path, and questions for the user. Save the answers and reserve the retry as described below. If the implementer is missing a permission, ask the user to grant it in the host or provider settings. Retry after the user confirms. Never change those settings yourself. For round 1, add the answers to the brief. For a later round, continue from the blocked run and add the answers to the corrections.
 3. **Done?** If `Fix` is empty, leave the loop.
 4. **Check each `Fix` finding against the code.** Fix genuine duplicates together and keep their original votes in the ledger. If you are convinced a finding is wrong although the reviewers agree, ask the user whether to fix or dismiss it. Add a dismissed finding to the brief's dismissed list and to the ledger with the reason `dismissed_by_user`. If a fix needs a decision the brief does not settle, ask the user and add the answer to the brief's decisions.
 5. **Round cap.** After round 3, if `Fix` is not empty, stop. Show the user the remaining findings and ask whether to run another round or hand over with them listed as not fixed.

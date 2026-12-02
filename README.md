@@ -27,13 +27,13 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
    * explore the code and write a short plan
    * collect decisions from the user, recommended option first; settle small gaps as assumptions
    * wait for the user to approve the plan
-   * write the **brief**: ticket, approved plan, user decisions, dismissed findings (none yet)
+   * write the **brief**: ticket, approved plan, user decisions, dismissed findings (none yet), and the fail-fast rule. If the sandbox or a permission rule blocks a command the plan needs, the implementer stops and returns blocked with a question that names the command and the missing permission. It does not work around the denial.
    * [ID] reserve run 1 with [2] `Update-TicketRound.ps1 -Start`
    * [ID] start `Invoke-TicketRound.ps1 -Launch` once with the brief and run ID. It runs the Feature Review launcher, records the terminal event, and returns one compact JSON result with the run ID and evidence paths.
    * wait for that result. On Codex Desktop, make one 55-second wait on the existing process handle per window. After a timeout, wait on the same handle. Recover by ledger and run ID if the handle is lost. Read detailed logs for failures or when intervention is needed.
 * on the Feature Review result:
    * failed → stop and report the cause
-   * implementer blocked → ask the user, add the answers to the brief or corrections, run the next round
+   * implementer blocked → ask the user, add the answers to the brief or corrections, run the next round. For a missing permission, the user grants it in the host or provider settings and confirms before the retry. The main session never changes those settings.
    * [D] show every finding in detail; release shows one progress line
    * `Fix` = findings with priority P0–P2 that the user has not dismissed
 * if `Fix` is not empty:
