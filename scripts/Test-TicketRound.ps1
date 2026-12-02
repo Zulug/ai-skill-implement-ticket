@@ -6,6 +6,7 @@ param()
 $ErrorActionPreference = 'Stop'
 $ticketRound = Join-Path $PSScriptRoot 'Update-TicketRound.ps1'
 $sendMessage = Join-Path $PSScriptRoot 'Send-SessionMessage.ps1'
+$waitResult = Join-Path $PSScriptRoot 'Wait-TicketResult.ps1'
 $workspace = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
 $fixture = Join-Path $tempRoot "implement-ticket-test-$([guid]::NewGuid())"
@@ -76,28 +77,63 @@ try {
     Assert-True ((Invoke-Round @{}).ContinueFrom -ceq $third.RunId) 'A blocked run is not the continuation source.'
 
     # A session message starts the provider in its own process and returns its session ID at once.
-    $fakeLog = Join-Path $fixture 'fake-provider.log'
-    $fake = if ($IsWindows) {
-        $path = Join-Path $fixture 'fake-codex.cmd'
-        Set-Content -LiteralPath $path -Value ("@echo ARGS %*>>`"$fakeLog`"`r`n@echo {`"type`":`"thread.started`",`"thread_id`":`"fake-thread`"}`r`n" +
-            "@findstr `"^`">>`"$fakeLog`"`r`n@ping -n 4 127.0.0.1 >nul")
-        $path
-    } else {
-        $path = Join-Path $fixture 'fake-codex'
-        Set-Content -LiteralPath $path -Value ("#!/bin/sh`necho `"ARGS `$*`" >> '$fakeLog'`n" +
-            "echo '{`"type`":`"thread.started`",`"thread_id`":`"fake-thread`"}'`ncat >> '$fakeLog'`nsleep 3")
-        & chmod +x $path
+    # A fake provider logs its arguments and input, prints its first record, and holds its input open.
+    function New-FakeProvider([string]$Name, [string]$Record, [string]$LogPath) {
+        if ($IsWindows) {
+            $path = Join-Path $fixture "$Name.cmd"
+            Set-Content -LiteralPath $path -Value ("@echo ARGS %*>>`"$LogPath`"`r`n@echo $Record`r`n" +
+                "@findstr `"^`">>`"$LogPath`"`r`n@ping -n 4 127.0.0.1 >nul")
+        } else {
+            $path = Join-Path $fixture $Name
+            Set-Content -LiteralPath $path -Value ("#!/bin/sh`necho `"ARGS `$*`" >> '$LogPath'`n" +
+                "echo '$Record'`ncat >> '$LogPath'`nsleep 3")
+            & chmod +x $path
+        }
         $path
     }
-    $previous = $env:CODEX_BIN_PATH
-    $env:CODEX_BIN_PATH = $fake
+    function Wait-FakeLog([string]$LogPath, [string]$Pattern) {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (!((Test-Path -LiteralPath $LogPath) -and (Get-Content -LiteralPath $LogPath -Raw) -match $Pattern) -and
+            $wait.Elapsed.TotalSeconds -lt 10) { Start-Sleep -Milliseconds 100 }
+        if (Test-Path -LiteralPath $LogPath) { Get-Content -LiteralPath $LogPath -Raw }
+    }
+    $fakeLog = Join-Path $fixture 'fake-provider.log'
+    $fake = New-FakeProvider 'fake-codex' '{"type":"thread.started","thread_id":"fake-thread"}' $fakeLog
+    $fakeClaudeLog = Join-Path $fixture 'fake-claude.log'
+    $fakeClaude = New-FakeProvider 'fake-claude' '{"type":"system","session_id":"fake-claude"}' $fakeClaudeLog
+    $saved = @{}
+    foreach ($name in 'CODEX_BIN_PATH', 'CLAUDE_BIN_PATH', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID') {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
     try {
+        # Without a provider session, the caller is unknown.
+        Assert-Rejected { & $sendMessage -Identify } '*calling session is unknown*' 'An unknown caller was identified.'
+        Assert-Rejected { & $sendMessage -Message 'x' -Workspace $workspace } '*Pass -Provider*' 'An unknown provider was accepted.'
+
+        # The calling session's provider is the default.
+        $env:CODEX_BIN_PATH = $fake
+        $env:CODEX_THREAD_ID = 'caller-thread'
+        $env:CLAUDE_CODE_SESSION_ID = 'other-session'
+        $caller = & $sendMessage -Identify | ConvertFrom-Json
+        Assert-True ($caller.Provider -ceq 'codex' -and $caller.SessionId -ceq 'caller-thread') "The caller was misidentified: $caller"
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        $sent = & $sendMessage -Provider codex -Session 'coordinator-thread' -Message "Result`nit's `"quoted`"" `
+        $sent = & $sendMessage -Session 'coordinator-thread' -Message "Result`nit's `"quoted`"" `
             -Workspace $workspace -Log (Join-Path $fixture 'session.jsonl') | ConvertFrom-Json
         $elapsed = $clock.Elapsed.TotalSeconds
+        $env:CODEX_THREAD_ID = $null
+        $caller = & $sendMessage -Identify | ConvertFrom-Json
+        Assert-True ($caller.Provider -ceq 'claude' -and $caller.SessionId -ceq 'other-session') "The caller was misidentified: $caller"
+
+        # A worker gets only its own permissions, as flags for its process. A folder with a space stays one argument.
+        $env:CLAUDE_BIN_PATH = $fakeClaude
+        $workerLedger = Join-Path $fixture 'ledger dir'
+        $worker = & $sendMessage -Message 'round' -Workspace $workspace -Log (Join-Path $fixture 'worker.jsonl') `
+            -WorkerLedger $workerLedger | ConvertFrom-Json
+        $codexWorker = & $sendMessage -Provider codex -Session 'worker-thread' -Message 'next round' -Workspace $workspace `
+            -Log (Join-Path $fixture 'codex-worker.jsonl') -WorkerLedger $workerLedger | ConvertFrom-Json
     } finally {
-        $env:CODEX_BIN_PATH = $previous
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     }
     Assert-True ($sent.SessionId -ceq 'fake-thread' -and $elapsed -lt 3) "The message did not return the session at once: $sent after $elapsed s."
     $clock.Restart()
@@ -106,6 +142,44 @@ try {
     $received = Get-Content -LiteralPath $fakeLog -Raw
     Assert-True ($received -match 'ARGS exec --skip-git-repo-check --json resume coordinator-thread -' -and
         $received.Contains("Result") -and $received.Contains("it's `"quoted`"")) "The provider did not receive the message: $received"
+
+    $ledgerPath = [IO.Path]::GetFullPath($workerLedger)
+    $rulePath = '/' + (($ledgerPath -replace '\\', '/') -replace '^([A-Za-z]):', { "/$($_.Groups[1].Value.ToLowerInvariant())" }) + '/**'
+    $quote = if ($IsWindows) { '"' } else { '' }
+    $claudeArgs = Wait-FakeLog $fakeClaudeLog 'round'
+    Assert-True ($worker.SessionId -ceq 'fake-claude' -and [IO.Directory]::Exists($ledgerPath)) "The worker did not start: $worker"
+    foreach ($expected in @("--add-dir $quote$ledgerPath$quote", '--disallowedTools PowerShell',
+            "$($quote)Bash(pwsh -NoProfile -File:*)$quote", "Write($rulePath)", "Edit($rulePath)", 'Skill(feature-review)')) {
+        Assert-True $claudeArgs.Contains($expected) "The worker's permissions lack $expected. Got: $claudeArgs"
+    }
+    $codexArgs = Wait-FakeLog $fakeLog 'next round'
+    $evidencePath = (Join-Path $HOME '.feature-review')
+    Assert-True ($codexWorker.SessionId -ceq 'fake-thread' -and
+        $codexArgs.Contains("exec --skip-git-repo-check --json --add-dir $quote$ledgerPath$quote --add-dir $evidencePath resume worker-thread -")) `
+        "The Codex worker did not get its folders: $codexArgs"
+
+    # The result wait reports a timeout, ignores a partial file, and returns when the file is complete.
+    $resultFile = Join-Path $fixture 'result-wait.json'
+    $timedOut = & $waitResult -ResultFile $resultFile -TimeoutSeconds 1 | ConvertFrom-Json
+    Assert-True ($timedOut.Status -ceq 'timeout') "The wait did not time out: $timedOut"
+    $writer = Start-Job -ArgumentList $resultFile -ScriptBlock {
+        param($Path)
+        Start-Sleep -Seconds 1
+        [IO.File]::WriteAllText($Path, '{"Result":{"Status":')
+        Start-Sleep -Seconds 1
+        [IO.File]::WriteAllText($Path, '{"Result":{"Status":"findings_ready"}}')
+    }
+    try {
+        $clock.Restart()
+        $waited = & $waitResult -ResultFile $resultFile -TimeoutSeconds 30 | ConvertFrom-Json
+        $elapsed = $clock.Elapsed.TotalSeconds
+    } finally {
+        $writer | Wait-Job | Remove-Job
+    }
+    Assert-True ($waited.Status -ceq 'findings_ready' -and $waited.ResultFile -ceq $resultFile -and $elapsed -ge 1.5) `
+        "The wait did not return the complete result: $waited after $elapsed s."
+    $again = & $waitResult -ResultFile $resultFile | ConvertFrom-Json
+    Assert-True ($again.Status -ceq 'findings_ready') "An existing result was not returned at once: $again"
     'Ticket round fixtures passed.'
 } finally {
     if ($fixture.StartsWith($tempRoot, [StringComparison]::Ordinal) -and [IO.Directory]::Exists($fixture)) {

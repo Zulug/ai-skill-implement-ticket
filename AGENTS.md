@@ -4,7 +4,8 @@ This repository contains the implement-ticket skill. It plans a ticket, uses fea
 
 - [SKILL.md](SKILL.md) defines the workflow of the coordinator and the worker.
 - [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs and records each run's result.
-- [scripts/Send-SessionMessage.ps1](scripts/Send-SessionMessage.ps1) starts or resumes a provider CLI session in its own process, for hosts without subagents.
+- [scripts/Send-SessionMessage.ps1](scripts/Send-SessionMessage.ps1) starts or resumes a provider CLI session in its own process. It is the only way to start the worker.
+- [scripts/Wait-TicketResult.ps1](scripts/Wait-TicketResult.ps1) waits for the worker's result file in a coordinator's monitor tool.
 
 ## README
 

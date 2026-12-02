@@ -8,7 +8,7 @@ description: Implement a ticket, task, or bug completely and leave it ready for 
 Take a ticket to an uncommitted change that is ready for human review. Two actors run it:
 
 - **The coordinator** (this session) plans, settles decisions with the user, picks the findings to fix, and hands over.
-- **The worker** runs the feature-review skill for each round and returns its result. It loads only that skill.
+- **The worker** runs the feature-review skill for each round and returns its result. It is a separate command-line session that `Send-SessionMessage.ps1` starts, and it loads only that skill.
 
 The coordinator never runs feature-review's scripts or reads its run files. It uses only the result the worker returns. Never name or assume a provider or model; say "the implementer" and "the reviewers".
 
@@ -17,9 +17,10 @@ The coordinator never runs feature-review's scripts or reads its run files. It u
 - Never commit, check in, stash, shelve, push, or switch branches. Preserve unrelated uncommitted changes.
 - Code changes come from the implementer, through feature-review.
 - Keep one active Feature Review run. Reattach to the active run when its outcome is unknown.
-- Never poll the worker or a script. Start the work, end the turn, and continue when the result arrives.
+- Never poll the worker or a script. Start the work, end the turn, and continue when the result arrives. Do not inspect or test the workspace while a run is active.
+- Start the worker only with `Send-SessionMessage.ps1`. Never start it as a subagent or in any other way.
 - Never run commands the workspace's instruction files reserve for the user, such as commands that change accounts, spend currency, or consume entitlements. List them in the handover instead.
-- Keep a JSON ticket ledger and the round ledger in a folder outside the workspace, such as `$HOME/.implement-ticket/<ticket>/`, so they survive context compaction. The ticket ledger holds the brief, decisions, dismissed and open findings, corrections, and the worker session.
+- Keep a JSON ticket ledger, the round ledger, the round messages, and the results in `$HOME/.implement-ticket/<ticket>/`, so they survive context compaction. The ticket ledger holds the brief, decisions, dismissed and open findings, corrections, and the worker session. If that folder is not writable, stop and tell the user. Never use another folder.
 
 ## Modes
 
@@ -66,7 +67,12 @@ It returns `RunId` and `ContinueFrom`. Only the call that creates a reservation 
 
 ### Send the round to the worker
 
-Write the round message:
+Choose how the result wakes you:
+
+- **Your host has a monitor tool**, which runs a command and wakes this session when the command prints a line. The worker only writes the result file.
+- **Otherwise**, the worker also resumes this session. Get its ID with `pwsh -NoProfile -File '<skill dir>/scripts/Send-SessionMessage.ps1' -Identify`.
+
+Write the round message to `<ledger folder>/round-<RunId>.txt`:
 
 ```text
 Use the feature-review skill in <release|debug> mode. Return its result for a calling agent.
@@ -85,29 +91,45 @@ The original brief, which the reviewers check the changes against:
 Open findings from earlier runs to re-check:
 <open findings, or none>
 
-<Return instruction for the host, below.>
+How to work and return the result:
+- You run as a command-line session. Your process ends when your turn ends, so no tool you start keeps running for you after that. Wait for feature-review's terminal event the way its skill describes for a session without a notification tool, using your own session ID. Feature Review resumes you when the run ends.
+- Get your provider and session ID with: pwsh -NoProfile -File '<skill dir>/scripts/Send-SessionMessage.ps1' -Identify
+- Run every command as `pwsh -NoProfile -File <script> <arguments>`. Other commands are denied.
+- Send no messages before the result.
+- If a command is blocked, a folder is not writable, or a step fails, do not work around it. Never move evidence or ledger files to another folder. Return a result with Status `failed`, the cause in Message, and the RunId.
+- Write the result as JSON to <ledger folder>/result-<RunId>.json.
+<Without a monitor tool:>
+- Then run: pwsh -NoProfile -File '<skill dir>/scripts/Send-SessionMessage.ps1' -Session '<coordinator session>' -Workspace '<root>' -MessageFile '<ledger folder>/result-<RunId>.json'
+- Then end your turn.
 ```
 
-Deliver it in the way the host supports:
+Start the worker, or resume it with `-Session '<worker session>'` for later rounds:
 
-- **Host with subagents that report back (Claude Code):** start the worker as a background subagent with the round message, and end the return instruction with "End your turn with the result as your final message." Send later rounds to the same subagent.
-- **Host without them (Codex):** start the worker as its own session, then end the turn:
+```bash
+pwsh -NoProfile -File '<skill dir>/scripts/Send-SessionMessage.ps1' -Workspace '<root>' \
+  -MessageFile '<ledger folder>/round-<RunId>.txt' -Log '<ledger folder>/worker.jsonl' -WorkerLedger '<ledger folder>'
+```
 
-  ```bash
-  pwsh -NoProfile -File '<skill dir>/scripts/Send-SessionMessage.ps1' -Provider codex \
-    -Workspace '<root>' -MessageFile '<round message file>' -Log '<ledger folder>/worker.jsonl'
-  ```
+`-WorkerLedger` gives only the worker the access it needs: running `pwsh` script files, using the feature-review skill, and writing to the ledger folder and Feature Review's evidence folder. Never change the user's own settings to grant it.
 
-  The return instruction is: "Write the result to `<ledger folder>/result-<RunId>.json`. Then run `pwsh -NoProfile -File '<skill dir>/scripts/Send-SessionMessage.ps1' -Provider codex -Session '<coordinator session>' -Workspace '<root>' -MessageFile '<ledger folder>/result-<RunId>.json'` and end your turn." The coordinator session is `$CODEX_THREAD_ID`. Send later rounds with the same command and `-Session '<worker session>'`. The new session uses the user's Codex configuration, which must let it run `pwsh` and the provider CLIs.
+If the command fails, the run failed. Record it with `-Complete '<RunId>' -Status 'failed'`, give the user the error, and ask how to proceed. Do not start the worker in another way.
 
-Save the worker session ID once it is known: the subagent ID, or the `SessionId` the command returns. Pass `-PreviousSessionId` when a new worker replaces the saved one.
+Save the worker session ID, the `SessionId` the command returns. Pass `-PreviousSessionId` when a new worker replaces the saved one.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
   -Ledger '<round-state.json>' -SessionRunId '<RunId>' -SubagentSessionId '<worker session>'
 ```
 
-If the result is lost, such as after a disconnect, ask the saved worker to attach to the same run ID. If the worker is gone, start a new one with the same round message. feature-review attaches to a run ID that already started instead of starting another.
+With a monitor tool, run this in it, then end the turn. After a deadline notice, arm it again with the same command.
+
+```bash
+pwsh -NoProfile -File '<skill dir>/scripts/Wait-TicketResult.ps1' -ResultFile '<ledger folder>/result-<RunId>.json'
+```
+
+Without one, end the turn. The worker's message resumes you.
+
+Read the result from `result-<RunId>.json`. If it is lost, such as after a disconnect, resume the saved worker and ask it to attach to the same run ID. If the worker is gone, start a new one with the same round message. feature-review attaches to a run ID that already started instead of starting another.
 
 ### Handle the result
 
