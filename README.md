@@ -6,7 +6,7 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
 
 - **Speed, cost, and quality.** Optimize for all three.
 - **Provider agnostic.** Work with Claude Code and Codex at minimum. Never name or assume a provider or model in the flow.
-- **Event-based.** The main session ends its turn and resumes on a Feature Review terminal event. Polling grows the session's context and cache.
+- **Terminal result.** Resume on the terminal result when the host supports notifications. On Codex Desktop, wait on the owning process handle in one bounded call per window. Polling for progress grows the session's context and cache.
 - **Release and debug modes.** Release solves the task and drops traces. Debug runs exactly the same instructions as release and adds traces. Release is the default. The user chooses debug.
 - **Installed skills only.** Every run uses the installed copies of implement-ticket and feature-review, found by skill name. A test runner sets up the environment so the copies under test are installed where the agent runs.
 - **Encapsulation.** implement-ticket uses feature-review only through the feature-review skill. It never runs feature-review's scripts or reads its run files. The flow below leaves out feature-review's internals. Its README describes them.
@@ -29,8 +29,8 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
    * wait for the user to approve the plan
    * write the **brief**: ticket, approved plan, user decisions, dismissed findings (none yet)
    * [ID] reserve run 1 with [2] `Update-TicketRound.ps1 -Start`
-   * run the feature-review skill with the brief and run ID
-   * end the turn and resume on the terminal event
+   * [ID] start `Invoke-TicketRound.ps1 -Launch` once with the brief and run ID. It runs the Feature Review launcher, records the terminal event, and returns one compact JSON result with the run ID and evidence paths.
+   * wait for that result. On Codex Desktop, make one 55-second wait on the existing process handle per window. After a timeout, wait on the same handle. Recover by ledger and run ID if the handle is lost. Read detailed logs for failures or when intervention is needed.
 * on the Feature Review result:
    * failed → stop and report the cause
    * implementer blocked → ask the user, add the answers to the brief or corrections, run the next round
@@ -41,7 +41,7 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
    * after round 3, ask the user: one more round, or hand over with the findings listed as open
    * write the corrections
    * [ID] reserve the next run with [2] `Update-TicketRound.ps1 -Advance <event ID>`
-   * run the feature-review skill with the new run ID, corrections, and open findings
+   * launch and wait for the next round with the new run ID, corrections, and open findings
 * if `Fix` is empty, hand over:
    * changes, decisions and assumptions, open findings with each reviewer's vote, checks for the user to run
    * [D] round history, fixed findings, timelines, and token usage
@@ -60,6 +60,10 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
 | Ticket ledger: brief, decisions, dismissed and open findings, corrections | Flow | User-driven state that survives context compaction. |
 | Ticket ledger: per-round findings, timings, token counts | [D] | Recoverable from feature-review's run records. Writing them costs output tokens. |
 
+## Verification
+
+Run `pwsh -NoProfile -File scripts/Test-TicketRound.ps1` for local tests. The tests cover terminal result delivery, startup and review failures, and reattaching to a process after timed and interrupted waits. See the [Desktop monitoring verification report](docs/desktop-monitoring-verification.md) for the two-arm Avalonia benchmark, the historical Jellyfin baseline, and the local Desktop wait check.
+
 ## Status
 
 The code does not match this README yet:
@@ -68,5 +72,4 @@ The code does not match this README yet:
 - `Invoke-TicketRound.ps1` and `Get-RoundFindings.ps1` run feature-review's launcher, watcher, status, and report scripts directly.
 - `Get-RoundFindings.ps1` computes the median priority. feature-review should report it.
 - The main session merges duplicates and re-checks earlier findings against the final code. feature-review should do both.
-- On Codex, the main session waits with repeated 55-second attaches, which is polling.
 - There is no release or debug mode.

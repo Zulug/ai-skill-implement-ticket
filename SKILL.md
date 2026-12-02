@@ -44,7 +44,7 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
 ## 3. Round loop
 
-Read the Feature Review skill for workspace, launch, monitoring, and evidence requirements. Run each round and handle its outcome in the main session.
+Read the Feature Review skill for workspace, launch, monitoring, and evidence requirements. Run each round to completion in one PowerShell process. Handle its compact result in the main session before reserving another round.
 
 Run `pwsh -NoProfile -File '<skill dir>/scripts/Get-FeatureReviewDirectory.ps1' -PreferInstalled`. This selects the installed Feature Review skill when available and supports a sibling development checkout. Read and use the selected copy throughout the ticket. Use the installed launcher for dogfooding.
 
@@ -59,11 +59,9 @@ pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
 
 Use the returned run ID, workspace, and absolute evidence root. The ledger also keeps the Feature Review directory and terminal event. Only the call that creates a reservation returns `Action: launch`.
 
-### Launch or attach to the round
+### Launch the round
 
-- **First launch.** Use the reservation returned with `Action: launch`. Submit the launch command once in a host task or shell. Save any returned handle in the ticket ledger with its run. If the host only supports a foreground wait, collect the shell's result and then attach for the terminal outcome.
-- **Attach only.** Wait for or recover the existing outcome. Use this after a timeout, lost response, or disconnect.
-- **Confirmed never submitted.** If the host confirms the original launch task was never submitted and there is no `LaunchClaimedAt` or launch evidence, use the saved reservation and launch arguments. An `awaiting_launch` status alone is insufficient.
+Use the reservation returned with `Action: launch`. Submit the launch command once in a host task or shell. Save any returned handle in the ticket ledger with its run. A foreground launch returns the result when it exits.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
@@ -72,24 +70,24 @@ pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
 
 For a fix round, add `-ContinueFrom '<latest implementer transcript>' -Corrections '<corrections>'`. Use the transcript of the latest implementation or continuation. A review-only run has no implementer. Pass multiline arguments through the host's argument API or quote them as literal values for its shell.
 
-The helper claims launch under the ledger lock before calling the existing Feature Review launcher. The claim survives a crash or disconnect. A claimed reservation stays attach-only, including when the launcher failed before creating its run directory. Feature Review also rejects a duplicate run ID in the same evidence root.
+The helper claims launch under the ledger lock, runs the existing Feature Review launcher, records the terminal event, and emits one compact JSON line. A claim survives a crash or disconnect. Use the saved launch arguments again only if the host confirms the launch task was never submitted and there is no claim or launch evidence.
 
 ### Wait for the compact result
 
-Wait for a Feature Review terminal event or an early launcher exit using the same ledger and run ID. With a bounded tool wait, choose a `-WaitSeconds` value that fits the host's deadline, such as 55 seconds on Codex Desktop when the tool can wait that long. Omit it for an immediate status check.
+On Codex Desktop, launch with `exec_command` and a short initial yield. If it returns a session ID, use `write_stdin` with that ID, empty `chars`, and `yield_time_ms: 55000`. Give the enclosing tool call enough time to return the full wait, such as 60 seconds. If the wait returns a live session, make the next bounded wait on the same handle. Routine monitoring takes one tool call per wait window. Read logs for failures or when intervention is needed.
+
+On hosts with terminal notifications, use those when available. In Claude Code, use the recovery command below as the only Monitor command. Set `-WaitSeconds` within the Monitor deadline. Monitor receives one JSON line for a terminal event, a blocker, or an unconfirmed launch. Attach to the same run ID if the Monitor wait expires.
+
+If the process handle is lost or the owner exits without a result, recover the active run ID using `Update-TicketRound.ps1` with only `-Ledger`. Use the same ledger and run ID in the recovery command. Use `-WaitSeconds 0` for an immediate check.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
-  -Ledger '<round-state.json>' -RunId '<run ID>' -WaitSeconds 55
+  -Ledger '<round-state.json>' -RunId '<run ID>' -WaitSeconds 55 -OutcomeOnly
 ```
-
-In Claude Code, use the attach command above as the only Monitor command. Add `-OutcomeOnly` and set `-WaitSeconds` within the Monitor deadline. Monitor receives one compact JSON line for a terminal event, a blocker, or an unconfirmed launch. Routine progress and timeouts on unclaimed reservations produce no line. Reattach to the same run after the wait expires.
 
 Handle the helper's compact JSON when the run reaches a terminal event or a blocker. It includes the run and event IDs, terminal status, transcript and evidence paths, problems, missing outputs, implementer details including questions, and both `Fix` and `NotFixed` with source IDs, votes, and assessments. Keep the raw launcher log, prompts, and provider output in the evidence root. The launcher log is at `<evidence root>/<run ID>.coordination/launcher.log`. Feature Review creates `<evidence root>/<run ID>/` for the transcript, terminal event, and step evidence.
 
-While the launcher is active, repeat attach on the same ID after a bounded wait. Feature Review's `Get-ReviewRunStatus.ps1` with the saved run ID and evidence root gives on-demand step progress.
-
-On reconnect, call `Update-TicketRound.ps1` with only `-Ledger` and attach to the saved run ID. A saved event or `terminal.json` can recover the same compact result. The ledger accepts repeated events for the active run and ignores stale events. Key saved findings and progress by `EventId` so repeated delivery can finish handling without duplicating them.
+A saved event or `terminal.json` can recover the same compact result. The ledger accepts repeated events for the active run and ignores stale events. Key saved findings and progress by `EventId` so repeated delivery can finish handling without duplicating them.
 
 If the wait expires after a claim and there is no launch record or launcher exit record, the helper returns `launch_unconfirmed` with the claim time and exact paths. The launch may still be starting. Inspect the original host task, ledger, launch record, and launcher log. Keep the reservation and attach to the same run. Use the confirmed-never-submitted path only for an unclaimed reservation with positive confirmation.
 
@@ -145,4 +143,4 @@ Give detailed evidence separately when asked. Use the ticket ledger to report al
 
 For an authorized comparison, identify the installed and development implement-ticket revisions and any working tree changes. Keep the same installed Feature Review launcher, equivalent briefs, equivalent starting states, and the same host settings. Label each run by its actual coordination path and note any fallback or reattach. Record the UTC time before launch and when the main session has the usable round result. Keep these timing points and any user wait intervals in the ticket ledger. Report elapsed wall time for each run with the same boundaries, including provider wait. Use the transcript's workflow start and end times to show the intervals before and after the pipeline when those records exist. The round state's `ReservedAt`, `LaunchClaimedAt`, and `TerminalReceivedAt` help explain delays within the development workflow.
 
-Record main session token counts from the host counters when available. Use per-turn values or deltas from documented cumulative counters when reusing a session. Mark unavailable counters as unreported. Read Feature Review provider step timing and usage from `Get-ReviewRunReport.ps1` using each saved transcript. Report provider step usage separately from host coordination usage, and preserve the report's notes about shared or cumulative usage.
+For Desktop, report model calls, wall time, uncached and cached input, cache writes, output, and estimated cost before, during, and after the pipeline. Count each bounded wait return and record any extra monitoring calls. Use per-request usage or deltas from cumulative counters when reusing a session. Mark unavailable counters as unreported. For every Feature Review round, report provider model calls and costs by provider. Use the saved transcript report and request-level logs. Preserve notes about shared or cumulative usage and label recorded and estimated costs.

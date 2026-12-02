@@ -36,7 +36,6 @@ if ($Launch) {
     if ([bool]$ContinueFrom -ne [bool]$Corrections) { throw 'Supply both -ContinueFrom and -Corrections to continue.' }
 
     $launcher = Join-Path $review 'Invoke-FeatureReview.ps1'
-    if (![IO.File]::Exists($launcher)) { throw "The Feature Review launcher is missing: $launcher" }
     $arguments = @{ Workspace = $round.Workspace; Feature = $Feature; RunId = $RunId; EvidenceRoot = $evidence }
     if ($ContinueFrom) {
         $arguments.ContinueFrom = $ContinueFrom
@@ -45,34 +44,37 @@ if ($Launch) {
     if ($Base) { $arguments.Base = $Base }
 
     # Keep coordination files beside the run directory. Feature Review creates the run directory itself.
-    $claim = & $update -Ledger $Ledger -ClaimLaunch $runKey | ConvertFrom-Json
-    if ($claim.Action -cne 'claimed') { return }
-    $ProgressPreference = 'SilentlyContinue'
-    $launchError = $null
-    $failurePath = $coordinationDirectory
-    try {
-        [void][IO.Directory]::CreateDirectory($coordinationDirectory)
-        $failurePath = $launcherLog
+    $round = & $update -Ledger $Ledger -ClaimLaunch $runKey | ConvertFrom-Json
+    if ($round.Action -ceq 'claimed') {
+        $ProgressPreference = 'SilentlyContinue'
+        $launchError = $null
+        $failurePath = $coordinationDirectory
         try {
-            & $launcher @arguments *> $launcherLog
-        } catch {
-            $launchError = $_.Exception.Message
-            $_ | Out-File -LiteralPath $launcherLog -Append
-        } finally {
-            $temporary = "$launcherExit.tmp"
-            $failurePath = $temporary
-            [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject @{ Error = $launchError } -Compress))
-            $failurePath = $launcherExit
-            [IO.File]::Move($temporary, $launcherExit)
+            [void][IO.Directory]::CreateDirectory($coordinationDirectory)
             $failurePath = $launcherLog
+            try {
+                if (![IO.File]::Exists($launcher)) { throw "The Feature Review launcher is missing: $launcher" }
+                & $launcher @arguments *> $launcherLog
+            } catch {
+                $launchError = $_.Exception.Message
+                $_ | Out-File -LiteralPath $launcherLog -Append
+            } finally {
+                $temporary = "$launcherExit.tmp"
+                $failurePath = $temporary
+                [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject @{ Error = $launchError } -Compress))
+                $failurePath = $launcherExit
+                [IO.File]::Move($temporary, $launcherExit)
+                $failurePath = $launcherLog
+            }
+        } catch {
+            $failureMessage = $_.Exception.Message
+            if ($launchError) { $failureMessage = "$launchError $failureMessage" }
+            $round = & $update -Ledger $Ledger -FailLaunch $runKey -ClaimId $round.LaunchClaimId `
+                -FailurePath $failurePath -FailureError $failureMessage | ConvertFrom-Json
         }
-    } catch {
-        $failureMessage = $_.Exception.Message
-        if ($launchError) { $failureMessage = "$launchError $failureMessage" }
-        $null = & $update -Ledger $Ledger -FailLaunch $runKey -ClaimId $claim.LaunchClaimId `
-            -FailurePath $failurePath -FailureError $failureMessage
+    } elseif ($round.RunId -cne $runKey -or !$round.LaunchFailure) {
+        return
     }
-    return
 }
 
 $response = [ordered]@{
@@ -107,7 +109,7 @@ try {
     if (!$event -and !$launchFailure -and [IO.File]::Exists($terminalFile)) {
         $event = [IO.File]::ReadAllText($terminalFile) | ConvertFrom-Json
     }
-    if (!$event -and !$launchFailure) {
+    if (!$event -and !$launchFailure -and !(Test-LauncherExitedBeforeLaunch)) {
         $statusScript = Join-Path $review 'scripts/Get-ReviewRunStatus.ps1'
         $status = & $statusScript -RunId $RunId -EvidenceRoot $evidence | ConvertFrom-Json
         $event = $status.Event
@@ -162,6 +164,8 @@ try {
         $response.Message = "The launcher exited before publishing $launchRecord. Inspect $launcherLog for the startup error."
         $exit = [IO.File]::ReadAllText($launcherExit) | ConvertFrom-Json
         if ($exit.Error) { $response.Problems = @($exit.Error) }
+    } elseif ($Launch) {
+        throw "The launcher exited without a terminal result. Inspect $terminalFile and $launcherLog."
     } elseif ($WaitSeconds -and $response.State -ceq 'awaiting_launch' -and $launchClaimedAt -and
         ![IO.File]::Exists($launchRecord) -and ![IO.File]::Exists($launcherExit)) {
         $response.State = 'launch_unconfirmed'

@@ -217,6 +217,14 @@ $launch = @{
 $lease = Start-ReviewRun $run $launch
 try {
     Write-ReviewRunStart $run $launch
+    if ($Feature -ceq 'held run') {
+        $release = Join-Path $EvidenceRoot "$RunId.release"
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (![IO.File]::Exists($release) -and $clock.Elapsed.TotalSeconds -lt 20) {
+            Start-Sleep -Milliseconds 50
+        }
+        if (![IO.File]::Exists($release)) { throw 'The test did not release the launcher.' }
+    }
     Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = @{ status = 'implemented' } }
     foreach ($name in 'review_a', 'review_b', 'cross_check_a', 'cross_check_b') {
         if ($name -eq 'cross_check_b' -and $Feature -ceq 'missing review') { continue }
@@ -248,30 +256,78 @@ try {
     })
     $jobs += $launchJobs
     $launchOutput = @(Receive-Job -Job $launchJobs -Wait)
-    $firstResult = & $worker -Ledger $ledger -RunId $first.RunId | ConvertFrom-Json
+    $recovered = & $worker -Ledger $ledger -RunId $first.RunId
+    $firstResult = $recovered | ConvertFrom-Json
     $record = Get-Content -LiteralPath $firstResult.LaunchRecord -Raw | ConvertFrom-Json
     $reconnect = & $ticketRound -Ledger $ledger | ConvertFrom-Json
     Assert-True ($firstResult.TerminalStatus -ceq 'findings_ready' -and $record.Feature -ceq $brief -and
         $record.Workspace -ceq $workspace -and !$firstResult.Fix.Count -and !$firstResult.NotFixed.Count -and
-        $reconnect.LaunchClaimedAt -and !$launchOutput.Count -and
+        $reconnect.LaunchClaimedAt -and $launchOutput.Count -eq 1 -and $launchOutput[0] -ceq $recovered -and
         (Get-Content -LiteralPath $firstResult.LauncherLog -Raw).Contains('Raw launcher output') -and
         @(Get-Content -LiteralPath (Join-Path $evidence "$($first.RunId).attempts")).Count -eq 1) `
-        'Concurrent dispatch did not invoke the launcher exactly once or leaked its raw output.'
+        'Concurrent dispatch did not return one recoverable result or invoked the launcher twice.'
 
     $next = & $ticketRound -Ledger $ledger -Advance $firstResult.EventId | ConvertFrom-Json
     $corrections = "A correction`nwith 'quotes'."
-    & $worker -Ledger $ledger -RunId $next.RunId -Launch -Feature $brief -ContinueFrom $firstResult.Transcript `
-        -Corrections $corrections -Base 'fixture-base'
-    $payload = & $worker -Ledger $ledger -RunId $next.RunId | ConvertFrom-Json
+    $payload = & $worker -Ledger $ledger -RunId $next.RunId -Launch -Feature $brief -ContinueFrom $firstResult.Transcript `
+        -Corrections $corrections -Base 'fixture-base' | ConvertFrom-Json
     $record = Get-Content -LiteralPath $payload.LaunchRecord -Raw | ConvertFrom-Json
     Assert-True ($payload.TerminalStatus -ceq 'findings_ready' -and $record.ContinueFrom -ceq $firstResult.Transcript -and
         $record.Corrections -ceq $corrections -and $record.Base -ceq 'fixture-base') 'A fix round lost its launch arguments.'
     $missing = & $ticketRound -Ledger $ledger -Advance $payload.EventId | ConvertFrom-Json
-    & $worker -Ledger $ledger -RunId $missing.RunId -Launch -Feature 'missing review'
-    $payload = & $worker -Ledger $ledger -RunId $missing.RunId | ConvertFrom-Json
+    $failedLine = & $worker -Ledger $ledger -RunId $missing.RunId -Launch -Feature 'missing review'
+    $payload = $failedLine | ConvertFrom-Json
     Assert-True ($payload.State -ceq 'terminal' -and $payload.TerminalStatus -ceq 'failed' -and
-        $payload.MissingReviewOutputs -contains 'cross_check_b' -and $payload.Message.Contains('cross_check_b')) `
+        $payload.MissingReviewOutputs -contains 'cross_check_b' -and $payload.Message.Contains('cross_check_b') -and
+        (& $worker -Ledger $ledger -RunId $missing.RunId -OutcomeOnly) -ceq $failedLine) `
         'An incomplete review did not identify the missing cross-check.'
+
+    $ledger = Join-Path $fixture 'process-wait-state.json'
+    $first = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
+    $startInfo = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    foreach ($arg in '-NoProfile', '-File', $worker, '-Ledger', $ledger, '-RunId', $first.RunId, '-Launch', '-Feature', 'held run') {
+        $startInfo.ArgumentList.Add($arg)
+    }
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $run = Get-ReviewRunPaths $first.RunId $evidence
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (![IO.File]::Exists($run.Launch) -and !$process.HasExited -and $clock.Elapsed.TotalSeconds -lt 10) {
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ([IO.File]::Exists($run.Launch) -and !$process.WaitForExit(250)) 'The bounded process wait did not expire.'
+
+        $cancellation = [Threading.CancellationTokenSource]::new()
+        try {
+            $wait = $process.WaitForExitAsync($cancellation.Token)
+            $cancellation.Cancel()
+            $interrupted = $false
+            try { $wait.GetAwaiter().GetResult() } catch [OperationCanceledException] { $interrupted = $true }
+            Assert-True ($interrupted -and !$process.HasExited) 'Interrupting the wait also stopped the launcher.'
+        } finally {
+            $cancellation.Dispose()
+        }
+
+        [IO.File]::WriteAllText((Join-Path $evidence "$($first.RunId).release"), '')
+        Assert-True ($process.WaitForExit(10000)) 'Reattaching to the same process did not return its result.'
+        $output = $stdout.GetAwaiter().GetResult().TrimEnd()
+        $payload = $output | ConvertFrom-Json
+        Assert-True ($process.ExitCode -eq 0 -and !$stderr.GetAwaiter().GetResult() -and $output -notmatch '[\r\n]' -and
+            $payload.RunId -ceq $first.RunId -and $payload.TerminalStatus -ceq 'findings_ready' -and
+            $payload.Transcript -ceq $run.Transcript -and $payload.TerminalFile -ceq $run.Terminal -and
+            (& $worker -Ledger $ledger -RunId $first.RunId -OutcomeOnly) -ceq $output -and
+            @(Get-Content -LiteralPath (Join-Path $evidence "$($first.RunId).attempts")).Count -eq 1) `
+            'The same process did not deliver one recoverable result after timeout and interruption.'
+    } finally {
+        if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
 
     # Release the failing launcher only after attach has entered the Feature Review wait.
     Copy-Item -LiteralPath $watch -Destination (Join-Path $fakeScripts 'Watch-ReviewRunFixture.ps1')
@@ -297,18 +353,20 @@ param([guid]$RunId, [string]$EvidenceRoot, [int]$TimeoutSeconds)
     Assert-True ([IO.File]::Exists($attemptsFile)) 'The startup fixture did not enter the launcher.'
     $waitSeconds = 10
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $payload = & $worker -Ledger $ledger -RunId $first.RunId -WaitSeconds $waitSeconds -OutcomeOnly | ConvertFrom-Json
+    $recovered = & $worker -Ledger $ledger -RunId $first.RunId -WaitSeconds $waitSeconds -OutcomeOnly
+    $payload = $recovered | ConvertFrom-Json
     $clock.Stop()
     Assert-True ($clock.Elapsed.TotalSeconds -lt $waitSeconds) `
         "Attach waited $($clock.Elapsed.TotalSeconds) seconds after an early launcher exit with a $waitSeconds second bound."
-    $null = Receive-Job -Job $startupJob -Wait
-    & $worker -Ledger $ledger -RunId $first.RunId -Launch -Feature $brief
+    $launchOutput = @(Receive-Job -Job $startupJob -Wait)
+    $duplicate = & $worker -Ledger $ledger -RunId $first.RunId -Launch -Feature $brief
     $launchRecord = Join-Path $evidence "$($first.RunId)/launch.json"
     $launcherLog = Join-Path $evidence "$($first.RunId).coordination/launcher.log"
     Assert-True ($payload.State -ceq 'launch_failed' -and $payload.LaunchRecord -ceq $launchRecord -and
         $payload.LauncherLog -ceq $launcherLog -and $payload.Message.Contains($launchRecord) -and
         $payload.Message.Contains($launcherLog) -and ![IO.File]::Exists($launchRecord) -and
-        $payload.Problems[0] -ceq 'Fixture startup error.' -and
+        $payload.Problems[0] -ceq 'Fixture startup error.' -and !$duplicate -and
+        $launchOutput.Count -eq 1 -and $launchOutput[0] -ceq $recovered -and
         (Get-Content -LiteralPath $payload.LauncherLog -Raw).Contains('Fixture startup error.') -and
         @(Get-Content -LiteralPath $attemptsFile).Count -eq 1) `
         'A startup failure lost its log or allowed the reservation to launch again.'
@@ -319,10 +377,12 @@ param([guid]$RunId, [string]$EvidenceRoot, [int]$TimeoutSeconds)
     [IO.File]::WriteAllText($badRoot, 'This file occupies the evidence root.')
     $first = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $badRoot `
         -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
-    & $worker -Ledger $ledger -RunId $first.RunId -Launch -Feature $brief
+    $launchOutput = & $worker -Ledger $ledger -RunId $first.RunId -Launch -Feature $brief
     $reconnect = & $ticketRound -Ledger $ledger | ConvertFrom-Json
-    $payload = & $worker -Ledger $ledger -RunId $first.RunId -OutcomeOnly | ConvertFrom-Json
+    $recovered = & $worker -Ledger $ledger -RunId $first.RunId -OutcomeOnly
+    $payload = $recovered | ConvertFrom-Json
     Assert-True (!$reconnect.LaunchClaimedAt -and $reconnect.LaunchFailure.Path -ceq $badRoot -and
+        $launchOutput -ceq $recovered -and
         $payload.State -ceq 'launch_failed' -and $payload.Message.Contains($badRoot) -and $payload.Message.Contains($ledger) -and
         $payload.Problems[0] -and $payload.Problems[0] -ceq $reconnect.LaunchFailure.Error -and [IO.File]::Exists($badRoot)) `
         'An evidence root that is a file was claimed or lost its persisted setup failure.'
@@ -335,8 +395,7 @@ param([guid]$RunId, [string]$EvidenceRoot, [int]$TimeoutSeconds)
         $retry.Workspace -ceq $workspace -and $retry.EvidenceRoot -ceq $badRoot -and
         $retry.FeatureReviewDirectory -ceq $first.FeatureReviewDirectory) `
         'Retrying a repaired preflight did not preserve the ticket settings.'
-    & $worker -Ledger $ledger -RunId $retry.RunId -Launch -Feature $brief
-    $payload = & $worker -Ledger $ledger -RunId $retry.RunId -OutcomeOnly | ConvertFrom-Json
+    $payload = & $worker -Ledger $ledger -RunId $retry.RunId -Launch -Feature $brief | ConvertFrom-Json
     $savedRetry = & $ticketRound -Ledger $ledger | ConvertFrom-Json
     Assert-True ($payload.TerminalStatus -ceq 'findings_ready' -and $savedRetry.RetriedLaunches.Count -eq 1 -and
         $savedRetry.RetriedLaunches[0].RunId -ceq $first.RunId -and
