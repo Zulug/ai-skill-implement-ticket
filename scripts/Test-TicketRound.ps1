@@ -44,11 +44,9 @@ try {
     $implicitStart = & $ticketRound -Ledger $ledger -Start -Workspace $workspace | ConvertFrom-Json
     Assert-True ($implicitStart.Action -ceq 'none' -and $implicitStart.RunId -ceq $first.RunId -and
         $implicitStart.EvidenceRoot -ceq $first.EvidenceRoot) 'Reconnecting without an explicit root lost the saved evidence root.'
-    $null = & $ticketRound -Ledger $ledger -SessionRunId $first.RunId -SubagentSessionId 'fixture-agent'
-    $reconnect = & $ticketRound -Ledger $ledger | ConvertFrom-Json
-    Assert-True ($reconnect.SubagentSessionId -ceq 'fixture-agent' -and $reconnect.ReservedAt -and
+    Assert-True ($reconnect.ReservedAt -and
         $reconnect.EvidenceRoot -ceq $evidence -and $reconnect.FeatureReviewDirectory -ceq $reviewDirectory) `
-        'The first round lost the saved worker or evidence location.'
+        'The first round lost its reservation time or saved paths.'
 
     $run = Get-ReviewRunPaths $first.RunId $first.EvidenceRoot
     $lease = Start-ReviewRun $run $launch
@@ -62,7 +60,7 @@ try {
             'The active run lost its on-demand progress.'
         $pending = & $worker -Ledger $ledger -RunId $run.RunId -WaitSeconds 1 | ConvertFrom-Json
         Assert-True ($pending.State -ceq 'running' -and !$pending.EventId -and $pending.Transcript -ceq $run.Transcript) `
-            'A bounded worker wait could not reattach to a live run.'
+            'A bounded wait could not reattach to a live run.'
         Assert-True ($null -eq (& $worker -Ledger $ledger -RunId $run.RunId -WaitSeconds 1 -OutcomeOnly)) `
             'The notification command emitted an outcome for routine progress or a quiet timeout.'
         Assert-RetryRejected $ledger $run.RunId
@@ -137,13 +135,8 @@ try {
     Assert-True ($advances.Count -eq 2 -and @($advances | Where-Object Action -ceq 'launch').Count -eq 1 -and
         $next.RunId -cne $first.RunId -and !$next.Event -and $advances[0].RunId -ceq $advances[1].RunId -and
         $next.RunId -ceq $advances[0].RunId) 'Duplicate handling reserved more than one correction run.'
-    Assert-True ($next.SubagentSessionId -ceq 'fixture-agent' -and $next.EvidenceRoot -ceq $evidence -and
-        !$next.TerminalReceivedAt -and !$next.LaunchClaimedAt) 'The fix round lost its worker or inherited stale run state.'
-    $staleSession = & $ticketRound -Ledger $ledger -SessionRunId $first.RunId -SubagentSessionId 'late-agent' | ConvertFrom-Json
-    Assert-True ($staleSession.SubagentSessionId -ceq 'fixture-agent') 'A late host reply replaced the active session.'
-    $replacement = & $ticketRound -Ledger $ledger -SessionRunId $next.RunId -SubagentSessionId 'replacement-agent' `
-        -PreviousSessionId 'fixture-agent' | ConvertFrom-Json
-    Assert-True ($replacement.SubagentSessionId -ceq 'replacement-agent') 'An active round could not save a replacement session.'
+    Assert-True ($next.EvidenceRoot -ceq $evidence -and
+        !$next.TerminalReceivedAt -and !$next.LaunchClaimedAt) 'The fix round lost its evidence root or inherited stale run state.'
     $stale = & $ticketRound -Ledger $ledger -ReceiveEvent $delivered | ConvertFrom-Json
     Assert-True ($stale.Action -ceq 'none' -and $stale.RunId -ceq $next.RunId -and !$stale.Event) `
         'A late notification replaced the next run.'
@@ -326,7 +319,6 @@ param([guid]$RunId, [string]$EvidenceRoot, [int]$TimeoutSeconds)
     [IO.File]::WriteAllText($badRoot, 'This file occupies the evidence root.')
     $first = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $badRoot `
         -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
-    $null = & $ticketRound -Ledger $ledger -SessionRunId $first.RunId -SubagentSessionId 'preflight-agent'
     & $worker -Ledger $ledger -RunId $first.RunId -Launch -Feature $brief
     $reconnect = & $ticketRound -Ledger $ledger | ConvertFrom-Json
     $payload = & $worker -Ledger $ledger -RunId $first.RunId -OutcomeOnly | ConvertFrom-Json
@@ -341,7 +333,7 @@ param([guid]$RunId, [string]$EvidenceRoot, [int]$TimeoutSeconds)
     $retry = & $ticketRound -Ledger $ledger -RetryLaunch $first.RunId | ConvertFrom-Json
     Assert-True ($retry.Action -ceq 'launch' -and $retry.RunId -cne $first.RunId -and !$retry.LaunchFailure -and
         $retry.Workspace -ceq $workspace -and $retry.EvidenceRoot -ceq $badRoot -and
-        $retry.FeatureReviewDirectory -ceq $fakeReview -and $retry.SubagentSessionId -ceq 'preflight-agent') `
+        $retry.FeatureReviewDirectory -ceq $first.FeatureReviewDirectory) `
         'Retrying a repaired preflight did not preserve the ticket settings.'
     & $worker -Ledger $ledger -RunId $retry.RunId -Launch -Feature $brief
     $payload = & $worker -Ledger $ledger -RunId $retry.RunId -OutcomeOnly | ConvertFrom-Json

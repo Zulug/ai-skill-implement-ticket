@@ -44,39 +44,26 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
 ## 3. Round loop
 
-Read the Feature Review skill for workspace, launch, monitoring, and evidence requirements. The coordinator owns the brief, user decisions, fix rule, round cap, and handover.
+Read the Feature Review skill for workspace, launch, monitoring, and evidence requirements. Run each round and handle its outcome in the main session.
 
 Run `pwsh -NoProfile -File '<skill dir>/scripts/Get-FeatureReviewDirectory.ps1' -PreferInstalled`. This selects the installed Feature Review skill when available and supports a sibling development checkout. Read and use the selected copy throughout the ticket. Use the installed launcher for dogfooding.
 
 ### Reserve a round
 
-Save the path of a separate `round-state.json` next to the ticket ledger. Reuse that path after reconnecting and on every round. Save the approved brief and launch arguments before dispatch. Reserve the first run after plan approval.
+Save the path of a separate `round-state.json` next to the ticket ledger. Reuse that path after reconnecting and on every round. Save the approved brief and launch arguments before launch. Reserve the first run after plan approval.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
   -Ledger '<round-state.json>' -Start -Workspace '<root>' -FeatureReviewDirectory '<feature-review dir>'
 ```
 
-Use the returned run ID, workspace, and absolute evidence root. The ledger also keeps the Feature Review directory, subagent session ID, and terminal event. Only the call that creates a reservation returns `Action: launch`.
+Use the returned run ID, workspace, and absolute evidence root. The ledger also keeps the Feature Review directory and terminal event. Only the call that creates a reservation returns `Action: launch`.
 
-### Dispatch to the round worker
+### Launch or attach to the round
 
-Use a dedicated host subagent by default when the current host exposes tools to start a subagent and collect its result. On a host without those capabilities, the coordinator runs the same PowerShell commands directly. Use the tools the host actually exposes. When the host supports another turn in the same subagent session, send later rounds to that session. If the host confirms delegation was unavailable before dispatch, the coordinator can take launch ownership through the confirmed-never-submitted path.
-
-Give the worker the workspace, approved brief, absolute skill and ledger paths, selected Feature Review directory, run ID, evidence root, and saved launch arguments. Give it one of these instructions:
-
-- **First dispatch.** Use the reservation returned with `Action: launch`. Submit the launch command once in a separate host task or shell. Keep its handle when the host returns one. If the host only supports a foreground wait, collect that shell's result and then attach for the terminal outcome.
+- **First launch.** Use the reservation returned with `Action: launch`. Submit the launch command once in a host task or shell. Save any returned handle in the ticket ledger with its run. If the host only supports a foreground wait, collect the shell's result and then attach for the terminal outcome.
 - **Attach only.** Wait for or recover the existing outcome. Use this after a timeout, lost response, or disconnect.
-- **Confirmed never submitted.** If the host confirms the original launch task was never submitted and there is no `LaunchClaimedAt` or launch evidence, use the saved reservation and launch arguments. Give launch ownership to one worker. An `awaiting_launch` status alone is insufficient.
-
-Save the host subagent session ID as soon as the host returns it. Reusing the session needs no new write. If the host gives a replacement session for the active run, pass the old ID with `-PreviousSessionId`. Save any host task or shell handle in the ticket ledger with its run.
-
-```bash
-pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
-  -Ledger '<round-state.json>' -SessionRunId '<run ID>' -SubagentSessionId '<host subagent ID>'
-```
-
-The worker's job is to launch when authorized, wait, and return the compact result below. It leaves code changes to Feature Review. It leaves user questions, triage decisions, and further reservations to the coordinator.
+- **Confirmed never submitted.** If the host confirms the original launch task was never submitted and there is no `LaunchClaimedAt` or launch evidence, use the saved reservation and launch arguments. An `awaiting_launch` status alone is insufficient.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
@@ -87,9 +74,9 @@ For a fix round, add `-ContinueFrom '<latest implementer transcript>' -Correctio
 
 The helper claims launch under the ledger lock before calling the existing Feature Review launcher. The claim survives a crash or disconnect. A claimed reservation stays attach-only, including when the launcher failed before creating its run directory. Feature Review also rejects a duplicate run ID in the same evidence root.
 
-### Wait and return the compact result
+### Wait for the compact result
 
-The worker waits for a Feature Review terminal event or an early launcher exit using the same ledger and run ID. With a bounded tool wait, choose a `-WaitSeconds` value that fits the host's deadline, such as 55 seconds on Codex Desktop when the tool can wait that long. Omit it for an immediate status check.
+Wait for a Feature Review terminal event or an early launcher exit using the same ledger and run ID. With a bounded tool wait, choose a `-WaitSeconds` value that fits the host's deadline, such as 55 seconds on Codex Desktop when the tool can wait that long. Omit it for an immediate status check.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
@@ -98,17 +85,17 @@ pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
 
 In Claude Code, use the attach command above as the only Monitor command. Add `-OutcomeOnly` and set `-WaitSeconds` within the Monitor deadline. Monitor receives one compact JSON line for a terminal event, a blocker, or an unconfirmed launch. Routine progress and timeouts on unclaimed reservations produce no line. Reattach to the same run after the wait expires.
 
-Return the helper's compact JSON to the coordinator when the run reaches a terminal event or a blocker. It includes the run and event IDs, terminal status, transcript and evidence paths, problems, missing outputs, implementer details including questions, and both `Fix` and `NotFixed` with source IDs, votes, and assessments. Keep the raw launcher log, prompts, and provider output in the evidence root. The launcher log is at `<evidence root>/<run ID>.coordination/launcher.log`. Feature Review creates `<evidence root>/<run ID>/` for the transcript, terminal event, and step evidence.
+Handle the helper's compact JSON when the run reaches a terminal event or a blocker. It includes the run and event IDs, terminal status, transcript and evidence paths, problems, missing outputs, implementer details including questions, and both `Fix` and `NotFixed` with source IDs, votes, and assessments. Keep the raw launcher log, prompts, and provider output in the evidence root. The launcher log is at `<evidence root>/<run ID>.coordination/launcher.log`. Feature Review creates `<evidence root>/<run ID>/` for the transcript, terminal event, and step evidence.
 
 While the launcher is active, repeat attach on the same ID after a bounded wait. Feature Review's `Get-ReviewRunStatus.ps1` with the saved run ID and evidence root gives on-demand step progress.
 
-On reconnect, call `Update-TicketRound.ps1` with only `-Ledger`. Use the saved subagent ID to collect its result or ask it to attach to the same run if the host supports that. If the agent or its result is unavailable, the coordinator runs the attach command directly. A saved event or `terminal.json` can recover the same compact result. The ledger accepts repeated events for the active run and ignores stale events. Key saved findings and progress by `EventId` so repeated delivery can finish handling without duplicating them.
+On reconnect, call `Update-TicketRound.ps1` with only `-Ledger` and attach to the saved run ID. A saved event or `terminal.json` can recover the same compact result. The ledger accepts repeated events for the active run and ignores stale events. Key saved findings and progress by `EventId` so repeated delivery can finish handling without duplicating them.
 
 If the wait expires after a claim and there is no launch record or launcher exit record, the helper returns `launch_unconfirmed` with the claim time and exact paths. The launch may still be starting. Inspect the original host task, ledger, launch record, and launcher log. Keep the reservation and attach to the same run. Use the confirmed-never-submitted path only for an unclaimed reservation with positive confirmation.
 
 The helper returns `launch_failed` if evidence setup fails or the launcher exits before publishing `launch.json`. For an early launcher exit, inspect the original host task, the saved launcher exit record and log, and the expected launch record path. Report the cause and exact paths. An exit record alone cannot be used to reserve a retry.
 
-After repairing a durably recorded evidence-root preflight or coordination-directory setup failure, the coordinator can explicitly reserve a fresh run in the same round ledger. Save the failed ID, outcome, and evidence paths in the ticket ledger first. The command accepts only setup failures recorded before the launcher call. It also archives the old ID and evidence paths in the round ledger and keeps the workspace, evidence root, selected Feature Review directory, and worker session. Dispatch with the saved arguments only when the command returns `Action: launch`. Repeated or stale retry commands cannot reserve another run. Keep an unconfirmed or running launch attach-only.
+After repairing a durably recorded evidence-root preflight or coordination-directory setup failure, reserve a fresh run in the same round ledger. Save the failed ID, outcome, and evidence paths in the ticket ledger first. The command accepts only setup failures recorded before the launcher call. It also archives the old ID and evidence paths in the round ledger and keeps the workspace, evidence root, and selected Feature Review directory. Launch with the saved arguments only when the command returns `Action: launch`. Repeated or stale retry commands cannot reserve another run. Keep an unconfirmed or running launch attach-only.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
@@ -126,9 +113,9 @@ Save both finding lists and the transcript in the ledger. Present every cross-ch
 3. **Done?** If `Fix` is empty, leave the loop.
 4. **Check each `Fix` finding against the code.** Fix genuine duplicates together and keep their original votes in the ledger. If you are convinced a finding is wrong although the reviewers agree, ask the user whether to fix or dismiss it. Add a dismissed finding to the brief's dismissed list and to the ledger with the reason `dismissed_by_user`. If a fix needs a decision the brief does not settle, ask the user and add the answer to the brief's decisions.
 5. **Round cap.** After round 3, if `Fix` is not empty, stop. Show the user the remaining findings and ask whether to run another round or hand over with them listed as not fixed.
-6. **Corrections.** Save the corrections in the ticket ledger before dispatch. For each issue to fix, give its location, evidence, impact, proposed fix, and any answers from the user.
+6. **Corrections.** Save the corrections in the ticket ledger before launch. For each issue to fix, give its location, evidence, impact, proposed fix, and any answers from the user.
 
-After saving the next round's brief or corrections, use the handled terminal `EventId` to reserve the next run. Repeated or stale events cannot reserve another run. The new reservation keeps the saved subagent session and evidence root.
+After saving the next round's brief or corrections, use the handled terminal `EventId` to reserve the next run. Repeated or stale events cannot reserve another run. The new reservation keeps the saved evidence root.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
@@ -156,6 +143,6 @@ End with one line saying the changes are uncommitted and ready to check in. Leav
 
 Give detailed evidence separately when asked. Use the ticket ledger to report all findings by round, including those fixed, with their original IDs, votes, and disposition. Give the run IDs, transcripts, and exact paths to evidence for failures or blockers.
 
-For an authorized comparison, identify the installed and development implement-ticket revisions and any working tree changes. Keep the same installed Feature Review launcher, equivalent briefs, equivalent starting states, and the same host settings. Label each run by its actual coordination path and note any fallback or reattach. Record the UTC time before dispatch and when the coordinator has the usable round result in both modes. Keep these timing points and any user wait intervals in the ticket ledger. Report elapsed wall time per mode with the same boundaries, including provider wait. Use the transcript's workflow start and end times to show the intervals before and after the pipeline when those records exist. The round state's `ReservedAt`, `LaunchClaimedAt`, and `TerminalReceivedAt` help explain delays within the development workflow.
+For an authorized comparison, identify the installed and development implement-ticket revisions and any working tree changes. Keep the same installed Feature Review launcher, equivalent briefs, equivalent starting states, and the same host settings. Label each run by its actual coordination path and note any fallback or reattach. Record the UTC time before launch and when the main session has the usable round result. Keep these timing points and any user wait intervals in the ticket ledger. Report elapsed wall time for each run with the same boundaries, including provider wait. Use the transcript's workflow start and end times to show the intervals before and after the pipeline when those records exist. The round state's `ReservedAt`, `LaunchClaimedAt`, and `TerminalReceivedAt` help explain delays within the development workflow.
 
-Record coordinator and subagent token counts separately from the host counters when they exist. Use per-turn values or deltas from documented cumulative counters when reusing a session. Mark unavailable counters as unreported. Read Feature Review provider step timing and usage from `Get-ReviewRunReport.ps1` using each saved transcript. Report provider step usage separately from host coordination usage, and preserve the report's notes about shared or cumulative usage.
+Record main session token counts from the host counters when available. Use per-turn values or deltas from documented cumulative counters when reusing a session. Mark unavailable counters as unreported. Read Feature Review provider step timing and usage from `Get-ReviewRunReport.ps1` using each saved transcript. Report provider step usage separately from host coordination usage, and preserve the report's notes about shared or cumulative usage.

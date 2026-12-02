@@ -11,9 +11,6 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'LaunchFailure')][string]$ClaimId,
     [Parameter(Mandatory, ParameterSetName = 'LaunchFailure')][string]$FailurePath,
     [Parameter(Mandatory, ParameterSetName = 'LaunchFailure')][string]$FailureError,
-    [Parameter(Mandatory, ParameterSetName = 'Session')][string]$SessionRunId,
-    [Parameter(Mandatory, ParameterSetName = 'Session')][string]$SubagentSessionId,
-    [Parameter(ParameterSetName = 'Session')][string]$PreviousSessionId,
     [Parameter(Mandatory, ParameterSetName = 'Receive')][string]$ReceiveEvent,
     [Parameter(Mandatory, ParameterSetName = 'Advance')][string]$Advance,
     [Parameter(Mandatory, ParameterSetName = 'Retry')][string]$RetryLaunch
@@ -109,14 +106,6 @@ try {
             $round.LaunchFailure = @{ Path = $FailurePath; Error = $FailureError }
             Save-Round $round
         }
-    } elseif ($SessionRunId) {
-        if ($SessionRunId -ceq $round.RunId -and $round.SubagentSessionId -cne $SubagentSessionId) {
-            if ([string]$round.SubagentSessionId -cne $PreviousSessionId) {
-                throw "The subagent session changed. Read the current ticket ledger: $path"
-            }
-            $round.SubagentSessionId = $SubagentSessionId
-            Save-Round $round
-        }
     } elseif ($ReceiveEvent) {
         $event = ConvertFrom-Json -InputObject $ReceiveEvent -AsHashtable
         if ($event.RunId -ceq $round.RunId) {
@@ -182,7 +171,6 @@ try {
         Workspace = $round.Workspace
         EvidenceRoot = $round.EvidenceRoot
         FeatureReviewDirectory = $round.FeatureReviewDirectory
-        SubagentSessionId = $round.SubagentSessionId
         ReservedAt = $round.ReservedAt
         LaunchClaimedAt = $round.LaunchClaimedAt
         LaunchClaimId = if ($action -ceq 'claimed') { $round.LaunchClaimId }
