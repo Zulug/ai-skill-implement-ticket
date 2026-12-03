@@ -37,6 +37,72 @@ function Get-Price([string]$Model, [long]$Uncached, [long]$Cached, [long]$Writes
     [math]::Round($usd, 6)
 }
 
+function Read-Lines([string]$Path) {
+    foreach ($line in [IO.File]::ReadLines($Path)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try { $line | ConvertFrom-Json -Depth 64 } catch { }
+    }
+}
+
+# Each step's binding (provider, effort), time window and provider session, from the run transcript.
+function Get-StepNodes([string]$Transcript) {
+    $nodes = @{}
+    foreach ($record in Read-Lines $Transcript) {
+        if (!$record.step -or "$($record.type)" -notlike 'node_*') { continue }
+        if ($record.type -ceq 'node_start') {
+            $nodes[$record.step] = [pscustomobject]@{
+                Start = $record.ts; End = $null; Session = $record.resume_session_id
+                Provider = $record.execution.binding.provider; Effort = $record.execution.binding.effort
+            }
+        } elseif ($nodes.ContainsKey($record.step)) {
+            $nodes[$record.step].End = $record.ts
+            if ($record.session_id) { $nodes[$record.step].Session = $record.session_id }
+        }
+    }
+    $nodes
+}
+
+# Model requests of one step. Claude: distinct API responses in the step's stdout. Codex: token usage
+# records in the provider session's rollout within the step's window, because reviewers and the
+# implementer resume one session across steps and runs. Other providers report none.
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$rollouts = @{}
+function Measure-StepRequests($Node, [string]$StepDirectory) {
+    if (!$Node) { return $null }
+    if ($Node.Provider -ceq 'claude') {
+        $stdout = Join-Path $StepDirectory 'stdout.jsonl'
+        if (![IO.File]::Exists($stdout)) { return $null }
+        $ids = [Collections.Generic.HashSet[string]]::new()
+        foreach ($record in Read-Lines $stdout) {
+            if ($record.type -ceq 'assistant' -and $record.message.id -and $record.message.model -cne '<synthetic>') {
+                [void]$ids.Add($record.message.id)
+            }
+        }
+        return $ids.Count
+    }
+    if ($Node.Provider -cne 'codex' -or !$Node.Session -or !$Node.Start -or !$Node.End) { return $null }
+    if (!$rollouts.ContainsKey($Node.Session)) {
+        $sessions = Join-Path $codexHome 'sessions'
+        $rollouts[$Node.Session] = if (Test-Path -LiteralPath $sessions -PathType Container) {
+            Get-ChildItem -LiteralPath $sessions -Recurse -File -Filter "rollout-*-$($Node.Session).jsonl" |
+                Select-Object -First 1 -ExpandProperty FullName
+        }
+    }
+    $rollout = $rollouts[$Node.Session]
+    if (!$rollout) { return $null }
+    $from = [datetimeoffset]$Node.Start; $to = [datetimeoffset]$Node.End
+    $count = 0
+    foreach ($line in [IO.File]::ReadLines($rollout)) {
+        if (!$line.Contains('"token_usage_record"')) { continue }
+        $record = try { $line | ConvertFrom-Json -Depth 64 } catch { $null }
+        if ($record.type -ceq 'token_usage_record' -and $record.timestamp) {
+            $at = [datetimeoffset]$record.timestamp
+            if ($at -ge $from -and $at -le $to) { $count++ }
+        }
+    }
+    $count
+}
+
 # Runs: the ledger's history, the active run, setup failures, and any added IDs.
 $ids = [Collections.Generic.List[string]]::new()
 foreach ($id in @($round.History | ForEach-Object { $_.RunId }) + @($round.RetriedLaunches | ForEach-Object { $_.RunId }) +
@@ -57,6 +123,7 @@ foreach ($id in $ids) {
     }
     $start = Get-Content -LiteralPath $transcript -TotalCount 1 | ConvertFrom-Json
     $report = & $reportScript -Transcript $transcript -Workspace $round.Workspace | ConvertFrom-Json
+    $nodes = Get-StepNodes $transcript
     $history = @($round.History | Where-Object { $_.RunId -ceq $id }) | Select-Object -First 1
     $terminal = Join-Path $round.EvidenceRoot "$id/terminal.json"
     $outcome = if ($history) { $history.EventType }
@@ -78,8 +145,10 @@ foreach ($id in $ids) {
         Transcript = $transcript
     })
     foreach ($step in $report.Steps) {
+        $node = $nodes[$step.Step]
         $steps.Add([pscustomobject]@{
-            RunId = $id; Step = $step.Step; Provider = $step.Provider; Model = $step.Model
+            RunId = $id; Run = $null; Step = $step.Step; Provider = $step.Provider; Model = $step.Model
+            Effort = $node.Effort; Requests = (Measure-StepRequests $node (Join-Path $round.EvidenceRoot "$id/$($step.Step)"))
             DurationSeconds = $step.DurationSeconds; Tokens = $step.Tokens
             CostBasis = $step.CostBasis; EstimatedUsd = $step.EstimatedUsd; Findings = $step.FindingsCount
         })
@@ -88,17 +157,19 @@ foreach ($id in $ids) {
 $runs = @($runs | Sort-Object { if ($_.StartedAt) { [datetimeoffset]$_.StartedAt } else { [datetimeoffset]::MaxValue } })
 $order = @($runs | ForEach-Object RunId)
 $steps = @($steps | Sort-Object { $order.IndexOf($_.RunId) }, { [array]::IndexOf(@('implement', 'continue', 'review_a', 'review_b', 'cross_check_a', 'cross_check_b'), $_.Step) })
-
-# Coordinating sessions.
-function Read-Lines([string]$Path) {
-    foreach ($line in [IO.File]::ReadLines($Path)) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        try { $line | ConvertFrom-Json -Depth 64 } catch { }
-    }
+# Runs are numbered in start order. A run's requests are its steps' requests, when any step reports them.
+foreach ($run in $runs) {
+    $number = [array]::IndexOf($order, $run.RunId) + 1
+    $runSteps = @($steps | Where-Object { $_.RunId -ceq $run.RunId })
+    foreach ($step in $runSteps) { $step.Run = $number }
+    $counted = @($runSteps | Where-Object { $null -ne $_.Requests })
+    $run | Add-Member -NotePropertyName Run -NotePropertyValue $number
+    $run | Add-Member -NotePropertyName Requests -NotePropertyValue $(if ($counted.Count) { [long]($counted | Measure-Object Requests -Sum).Sum })
 }
 
+# Coordinating sessions.
 function Measure-CodexSession([string]$Path, [string]$Role) {
-    $meta = $null; $model = $null; $models = @{}
+    $meta = $null; $model = $null; $models = @{}; $efforts = [ordered]@{}
     $requests = 0; $uncached = 0L; $cached = 0L; $writes = 0L; $output = 0L; $reasoning = 0L; $usd = [decimal]0; $unpriced = 0
     $turns = [Collections.Generic.List[object]]::new(); $turnStart = $null; $waits = 0; $first = $null; $last = $null
     foreach ($record in Read-Lines $Path) {
@@ -106,7 +177,7 @@ function Measure-CodexSession([string]$Path, [string]$Role) {
         $payload = $record.payload
         switch ($record.type) {
             'session_meta' { $meta = $meta ?? $payload }
-            'turn_context' { $model = $payload.model }
+            'turn_context' { $model = $payload.model; if ($payload.effort) { $efforts[$payload.effort] = 1 } }
             'token_usage_record' {
                 $usage = $payload.usage
                 $requests++
@@ -136,7 +207,7 @@ function Measure-CodexSession([string]$Path, [string]$Role) {
         }
     }
     [pscustomobject]@{
-        Session = $meta.id; Role = $Role; Host = 'codex'; Path = $Path; Models = @($models.Keys | Where-Object { $_ })
+        Session = $meta.id; Role = $Role; Host = 'codex'; Path = $Path; Models = @($models.Keys | Where-Object { $_ }); Efforts = @($efforts.Keys)
         FirstAt = $first; LastAt = $last; Requests = $requests; Turns = @($turns)
         ActiveSeconds = [math]::Round((@($turns | ForEach-Object Seconds) | Measure-Object -Sum).Sum, 1)
         WaitCalls = $waits
@@ -149,7 +220,7 @@ function Measure-ClaudeSession([string]$Path, [string]$Role) {
     $messages = [ordered]@{}; $turns = [Collections.Generic.List[object]]::new()
     $turnStart = $null; $turnEnd = $null; $first = $null; $last = $null
     # Time spent waiting for the user's answer to a question or plan is not active time.
-    $questions = @{}; $userWait = 0.0
+    $questions = @{}; $userWait = 0.0; $efforts = [ordered]@{}
     function Close-Turn {
         if ($turnStart -and $turnEnd) {
             $total = (([datetimeoffset]$turnEnd) - ([datetimeoffset]$turnStart)).TotalSeconds
@@ -163,6 +234,7 @@ function Measure-ClaudeSession([string]$Path, [string]$Role) {
         # Claude Code writes <synthetic> messages for errors and interrupts. No model ran for them.
         if ($record.type -ceq 'assistant' -and $record.message.usage -and $record.message.model -cne '<synthetic>') {
             $messages[$record.message.id] = $record.message
+            if ($record.effort) { $efforts[$record.effort] = 1 }
             $turnEnd = $record.timestamp
             foreach ($block in @($record.message.content | Where-Object { $_.type -ceq 'tool_use' })) {
                 if ($block.name -cin @('AskUserQuestion', 'ExitPlanMode')) { $questions[$block.id] = $record.timestamp }
@@ -199,7 +271,7 @@ function Measure-ClaudeSession([string]$Path, [string]$Role) {
     }
     [pscustomobject]@{
         # A forked session keeps its parent's ID in its records, so the file name identifies it.
-        Session = [IO.Path]::GetFileNameWithoutExtension($Path); Role = $Role; Host = 'claude'; Path = $Path; Models = @($models.Keys | Where-Object { $_ })
+        Session = [IO.Path]::GetFileNameWithoutExtension($Path); Role = $Role; Host = 'claude'; Path = $Path; Models = @($models.Keys | Where-Object { $_ }); Efforts = @($efforts.Keys)
         FirstAt = $first; LastAt = $last; Requests = $messages.Count; Turns = @($turns)
         ActiveSeconds = [math]::Round((@($turns | ForEach-Object Seconds) | Measure-Object -Sum).Sum, 1)
         WaitCalls = $null
@@ -255,6 +327,7 @@ $result = [ordered]@{
     Sessions = @($sessions)
     Totals = [ordered]@{
         PipelineWallSeconds = (Add-Sum $runs 'WallSeconds')
+        PipelineRequests = (Add-Sum $runs 'Requests')
         PipelineUsd = $pipelineUsd
         PipelineUsdByProvider = $byProvider
         # Subsessions run inside the host's turns, so only the host's turns count as active time.
@@ -274,25 +347,25 @@ function Time($Seconds) { if ($null -eq $Seconds) { '-' } else { [timespan]::Fro
 $out = [Collections.Generic.List[string]]::new()
 $out.Add('## Feature Review runs')
 $out.Add('')
-$out.Add('| Run | Mode | Started (UTC) | Wall | Outcome | Findings | Uncached in | Cached in | Cache writes | Output | Cost |')
-$out.Add('|---|---|---|---|---|---:|---:|---:|---:|---:|---:|')
+$out.Add('| Run | Mode | Started (UTC) | Wall | Outcome | Findings | Requests | Uncached in | Cached in | Cache writes | Output | Cost |')
+$out.Add('|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|')
 foreach ($run in $runs) {
-    $out.Add("| ``$($run.RunId.Substring(0, 8))`` | $($run.Mode) | $(if ($run.StartedAt) { ([datetimeoffset]$run.StartedAt).UtcDateTime.ToString('yyyy-MM-dd HH:mm') }) | $(Time $run.WallSeconds) | $($run.Outcome) | $($run.Findings) | $(F $run.Tokens.UncachedInput) | $(F $run.Tokens.CachedInput) | $(F $run.Tokens.InputCacheWrites) | $(F $run.Tokens.Output) | $(Usd $run.EstimatedUsd) |")
+    $out.Add("| $($run.Run) | $($run.Mode) | $(if ($run.StartedAt) { ([datetimeoffset]$run.StartedAt).UtcDateTime.ToString('yyyy-MM-dd HH:mm') }) | $(Time $run.WallSeconds) | $($run.Outcome) | $($run.Findings) | $(F $run.Requests) | $(F $run.Tokens.UncachedInput) | $(F $run.Tokens.CachedInput) | $(F $run.Tokens.InputCacheWrites) | $(F $run.Tokens.Output) | $(Usd $run.EstimatedUsd) |")
 }
 $out.Add('')
-$out.Add('| Run | Step | Model | Time | Uncached in | Cached in | Cache writes | Output | Cost | Basis |')
-$out.Add('|---|---|---|---|---:|---:|---:|---:|---:|---|')
+$out.Add('| Run · Step | Model | Effort | Requests | Time | Uncached in | Cached in | Cache writes | Output | Cost |')
+$out.Add('|---|---|---|---:|---|---:|---:|---:|---:|---:|')
 foreach ($step in $steps) {
-    $out.Add("| ``$($step.RunId.Substring(0, 8))`` | $($step.Step) | $($step.Model) | $(Time $step.DurationSeconds) | $(F $step.Tokens.UncachedInput) | $(F $step.Tokens.CachedInput) | $(F $step.Tokens.InputCacheWrites) | $(F $step.Tokens.Output) | $(Usd $step.EstimatedUsd) | $($step.CostBasis) |")
+    $out.Add("| $($step.Run) · $($step.Step) | $($step.Model) | $(if ($step.Effort) { $step.Effort } else { '-' }) | $(F $step.Requests) | $(Time $step.DurationSeconds) | $(F $step.Tokens.UncachedInput) | $(F $step.Tokens.CachedInput) | $(F $step.Tokens.InputCacheWrites) | $(F $step.Tokens.Output) | $(Usd $step.EstimatedUsd) |")
 }
 if ($sessions.Count) {
     $out.Add('')
     $out.Add('## Coordinating session')
     $out.Add('')
-    $out.Add('| Session | Role | Models | Requests | Turns | Active | Empty waits | Uncached in | Cached in | Cache writes | Output | Cost |')
-    $out.Add('|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|')
+    $out.Add('| Session | Role | Models | Effort | Requests | Turns | Active | Empty waits | Uncached in | Cached in | Cache writes | Output | Cost |')
+    $out.Add('|---|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|')
     foreach ($session in $sessions) {
-        $out.Add("| ``$("$($session.Session)".Substring(0, [math]::Min(8, "$($session.Session)".Length)))`` | $($session.Role) | $($session.Models -join ', ') | $($session.Requests) | $($session.Turns.Count) | $(Time $session.ActiveSeconds) | $(F $session.WaitCalls) | $(F $session.Tokens.UncachedInput) | $(F $session.Tokens.CachedInput) | $(F $session.Tokens.InputCacheWrites) | $(F $session.Tokens.Output) | $(Usd $session.EstimatedUsd) |")
+        $out.Add("| ``$("$($session.Session)".Substring(0, [math]::Min(8, "$($session.Session)".Length)))`` | $($session.Role) | $($session.Models -join ', ') | $(if ($session.Efforts.Count) { $session.Efforts -join ', ' } else { '-' }) | $($session.Requests) | $($session.Turns.Count) | $(Time $session.ActiveSeconds) | $(F $session.WaitCalls) | $(F $session.Tokens.UncachedInput) | $(F $session.Tokens.CachedInput) | $(F $session.Tokens.InputCacheWrites) | $(F $session.Tokens.Output) | $(Usd $session.EstimatedUsd) |")
     }
     $coordinator = $sessions | Where-Object Role -eq 'host' | Select-Object -First 1
     $out.Add('')
@@ -308,7 +381,7 @@ $out.Add('')
 $out.Add('## Totals')
 $out.Add('')
 if ($runs.Count) {
-    $out.Add("- Pipeline: $(Time $result.Totals.PipelineWallSeconds) wall time, $(Usd $pipelineUsd) ($(($byProvider.Keys | ForEach-Object { "$_ $(Usd $byProvider[$_])" }) -join ', ')).")
+    $out.Add("- Pipeline: $(Time $result.Totals.PipelineWallSeconds) wall time, $(F $result.Totals.PipelineRequests) model requests, $(Usd $pipelineUsd) ($(($byProvider.Keys | ForEach-Object { "$_ $(Usd $byProvider[$_])" }) -join ', ')).")
 } else {
     $out.Add('- Pipeline: no Feature Review runs found.')
 }

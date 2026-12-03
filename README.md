@@ -62,8 +62,9 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
 ### [3] [D] Get-TicketDebugReport.ps1 - pwsh script (debug report)
 
 * [D] input: the round ledger, optional earlier run IDs, and the coordinating session's transcript (Codex rollout or Claude Code session)
-* [D] reads each run's Feature Review report, and the coordinating session's requests, turns, tokens, and subsessions
-* [D] prints Markdown tables of runs, steps, the coordinating session, and totals, with recorded or estimated costs from feature-review's `prices.json`
+* [D] reads each run's Feature Review report, and the coordinating session's effort, requests, turns, tokens, and subsessions
+* [D] reads each step's effort from the run transcript, and counts its model requests from the step's Claude output or the Codex session rollout under `~/.codex/sessions`
+* [D] prints Markdown tables of runs (numbered in start order), steps (`<run> · <step>`, with effort and requests), the coordinating session, and totals, with recorded or estimated costs from feature-review's `prices.json`. `-Json` also gives each step's cost basis
 * [D] reads files only, so it costs no model tokens
 
 ## Records
@@ -84,7 +85,7 @@ The code does not match this README yet:
 
 - `Get-FeatureReviewDirectory.ps1` also accepts a Feature Review checkout beside implement-ticket.
 - `Invoke-TicketRound.ps1` and `Get-RoundFindings.ps1` run feature-review's launcher, watcher, status, and report scripts directly.
-- `Get-TicketDebugReport.ps1` runs feature-review's report script and reads its `prices.json`, each run's `terminal.json`, and the first transcript record directly.
+- `Get-TicketDebugReport.ps1` runs feature-review's report script and reads its `prices.json`, each run's `terminal.json` and transcript, step output, and Codex session rollouts directly.
 - `Get-RoundFindings.ps1` computes the median priority. feature-review should report it.
 - The main session merges duplicates and re-checks earlier findings against the final code. feature-review should do both.
 - There is no release or debug mode.
