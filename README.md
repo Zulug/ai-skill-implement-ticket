@@ -25,11 +25,15 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
 * initial flow:
    * read the ticket (Jira through the Atlassian tools), find the workspace root
    * explore the code and write a short plan
+   * list each check with its command and who runs it: the implementer runs every check its sandbox allows; the main session runs checks that need host access, such as simulators, devices, local sockets, network access, or writes outside the workspace
    * collect decisions from the user, recommended option first; settle small gaps as assumptions
-   * wait for the user to approve the plan
-   * write the **brief**: ticket, approved plan, user decisions, dismissed findings (none yet), and the fail-fast rule. If the sandbox or a permission rule blocks a command the plan needs, the implementer stops and returns blocked with a question that names the command and the missing permission. It does not work around the denial.
+   * in one message, ask the user to approve the plan, to allow sending the brief, source, diffs, and test output to the providers in feature-review's `models.yaml` (named), and, for each implementer check that needs host access, to grant the implementer full access or move the check to the main session
+   * wait for the answers
+   * preflight the main-session checks: run the cheapest form of each once and request any escalation now
+   * write the **brief**: ticket, approved plan, checks and who runs them, user decisions, dismissed findings (none yet), open findings already triaged (none yet), fixes made in the last round (none yet), and the fail-fast rule. If the sandbox or a permission rule blocks a command the plan needs, the implementer stops and returns blocked with a question that names the command and the missing permission. It does not work around the denial.
    * [ID] reserve run 1 with [2] `Update-TicketRound.ps1 -Start`
    * [ID] start `Invoke-TicketRound.ps1 -Launch` once with the brief and run ID. It runs the Feature Review launcher, records the terminal event, and returns one compact JSON result with the run ID and evidence paths.
+   * while the round runs, only wait. The main session does not build, test, or inspect the change.
    * wait for that result. On Codex Desktop, make one 55-second wait on the existing process handle per window. After a timeout, wait on the same handle. Recover by ledger and run ID if the handle is lost. Read detailed logs for failures or when intervention is needed.
 * on the Feature Review result:
    * failed → stop and report the cause
@@ -40,24 +44,34 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
    * review the findings with your own judgment; ask the user when one looks wrong or needs a decision
    * after round 3, ask the user: one more round, or hand over with the findings listed as open
    * write the corrections
+   * update the brief's lists: open findings already triaged (`low_priority`, `peer_disputed`, `peer_needs_evidence`, merged across rounds), and the fixes sent in this round's corrections. Reviewers skip the first list unless a finding got worse or has new evidence, and check each fix in the second.
    * [ID] reserve the next run with [2] `Update-TicketRound.ps1 -Advance <event ID>`
    * launch and wait for the next round with the new run ID, corrections, and open findings
-* if `Fix` is empty, hand over:
+* if `Fix` is empty, run the main-session checks once against the final change. A failure caused by the change becomes a `Fix` finding and starts another round.
+* then hand over:
    * changes, decisions and assumptions, open findings with each reviewer's vote, checks for the user to run
-   * [D] round history, fixed findings, timelines, and token usage
+   * [D] round history, fixed findings, timelines, and token usage. [3] `Get-TicketDebugReport.ps1` prints the timing, token, and cost tables.
 
 ### [2] [ID] Update-TicketRound.ps1 - pwsh script (round ledger)
 
 * [ID] keeps `round-state.json` under a lock: one active run at a time
 * [ID] `-Start` reserves the first run ID; `-Advance <event ID>` reserves the next one
 * [ID] accepts the active run's terminal event and ignores stale ones
+* [D] keeps each finished run in `History` for the debug report
+
+### [3] [D] Get-TicketDebugReport.ps1 - pwsh script (debug report)
+
+* [D] input: the round ledger, optional earlier run IDs, and the coordinating session's transcript (Codex rollout or Claude Code session)
+* [D] reads each run's Feature Review report, and the coordinating session's requests, turns, tokens, and subsessions
+* [D] prints Markdown tables of runs, steps, the coordinating session, and totals, with recorded or estimated costs from feature-review's `prices.json`
+* [D] reads files only, so it costs no model tokens
 
 ## Records
 
 | Record | Mark | Why |
 |---|---|---|
-| `round-state.json` | [ID] | Run IDs and terminal event. Reattach after a disconnect without a second launch. |
-| Ticket ledger: brief, decisions, dismissed and open findings, corrections | Flow | User-driven state that survives context compaction. |
+| `round-state.json` | [ID] | Run IDs and terminal event. Reattach after a disconnect without a second launch. Its `History` lists finished runs for the debug report [D]. |
+| Ticket ledger: brief, decisions, data and access answers, dismissed and open findings, fixes per round, corrections, main-session check results | Flow | User-driven state that survives context compaction. |
 | Ticket ledger: per-round findings, timings, token counts | [D] | Recoverable from feature-review's run records. Writing them costs output tokens. |
 
 ## Verification
@@ -70,6 +84,7 @@ The code does not match this README yet:
 
 - `Get-FeatureReviewDirectory.ps1` also accepts a Feature Review checkout beside implement-ticket.
 - `Invoke-TicketRound.ps1` and `Get-RoundFindings.ps1` run feature-review's launcher, watcher, status, and report scripts directly.
+- `Get-TicketDebugReport.ps1` runs feature-review's report script and reads its `prices.json`, each run's `terminal.json`, and the first transcript record directly.
 - `Get-RoundFindings.ps1` computes the median priority. feature-review should report it.
 - The main session merges duplicates and re-checks earlier findings against the final code. feature-review should do both.
 - There is no release or debug mode.

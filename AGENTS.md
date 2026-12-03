@@ -4,7 +4,8 @@ This repository contains the implement-ticket skill. It plans a ticket, uses fea
 
 - [SKILL.md](SKILL.md) defines the workflow run by the coordinating agent.
 - [scripts/Get-RoundFindings.ps1](scripts/Get-RoundFindings.ps1) classifies one round's findings into `Fix` and `NotFixed` using the fix rule.
-- [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs and records the active run's terminal event.
+- [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs, records the active run's terminal event, and keeps finished runs in `History`.
+- [scripts/Get-TicketDebugReport.ps1](scripts/Get-TicketDebugReport.ps1) prints the debug report: runs, steps, the coordinating session's usage, and costs. It reads files only.
 
 ## README
 

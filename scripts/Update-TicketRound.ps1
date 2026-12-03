@@ -153,6 +153,16 @@ try {
             })
         } elseif ($round.Event.Type -eq 'failed') {
             throw "A failed round requires user attention. Transcript: $($round.Event.Transcript)"
+        } else {
+            # Finished runs stay listed for the debug report.
+            $round.History += @(@{
+                RunId = $round.RunId
+                ReservedAt = $round.ReservedAt
+                LaunchClaimedAt = $round.LaunchClaimedAt
+                TerminalReceivedAt = $round.TerminalReceivedAt
+                EventType = $round.Event.Type
+                Transcript = $round.Event.Transcript
+            })
         }
         $round.RunId = [guid]::NewGuid().ToString('D')
         $round.ReservedAt = [DateTimeOffset]::UtcNow.ToString('o')
@@ -176,6 +186,7 @@ try {
         LaunchClaimId = if ($action -ceq 'claimed') { $round.LaunchClaimId }
         LaunchFailure = $round.LaunchFailure
         RetriedLaunches = $round.RetriedLaunches
+        History = $round.History
         TerminalReceivedAt = $round.TerminalReceivedAt
         Event = $round.Event
     } | ConvertTo-Json -Depth 8 -Compress

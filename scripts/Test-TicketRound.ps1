@@ -170,7 +170,9 @@ try {
             Assert-True ($payload.Implementer.Questions[0] -ceq 'Which option?' -and !$payload.Fix.Count -and !$payload.NotFixed.Count) `
                 'The blocker question was not available or the empty report invented a finding.'
             $next = & $ticketRound -Ledger $ledger -Advance $accepted.Event.EventId | ConvertFrom-Json
-            Assert-True ($next.Action -ceq 'launch' -and $next.RunId -cne $run.RunId) 'The answered blocker did not reserve a retry.'
+            Assert-True ($next.Action -ceq 'launch' -and $next.RunId -cne $run.RunId -and
+                $next.History[-1].RunId -ceq $run.RunId -and $next.History[-1].EventType -ceq 'implementer_blocked') `
+                'The answered blocker did not reserve a retry or lost the blocked run.'
         } else {
             $rejected = $false
             try { $null = & $ticketRound -Ledger $ledger -Advance $accepted.Event.EventId } catch { $rejected = $true }
@@ -275,6 +277,10 @@ try {
     Assert-True ($payload.TerminalStatus -ceq 'findings_ready' -and $record.ContinueFrom -ceq $firstResult.Transcript -and
         $record.Corrections -ceq $corrections -and $record.Base -ceq 'fixture-base') 'A fix round lost its launch arguments.'
     $missing = & $ticketRound -Ledger $ledger -Advance $payload.EventId | ConvertFrom-Json
+    Assert-True ($missing.History.Count -eq 2 -and $missing.History[0].RunId -ceq $first.RunId -and
+        $missing.History[1].RunId -ceq $next.RunId -and $missing.History[1].EventType -ceq 'findings_ready' -and
+        $missing.History[1].Transcript -ceq $payload.Transcript -and $missing.History[1].TerminalReceivedAt) `
+        'The round ledger lost a finished run.'
     $failedLine = & $worker -Ledger $ledger -RunId $missing.RunId -Launch -Feature 'missing review'
     $payload = $failedLine | ConvertFrom-Json
     Assert-True ($payload.State -ceq 'terminal' -and $payload.TerminalStatus -ceq 'failed' -and

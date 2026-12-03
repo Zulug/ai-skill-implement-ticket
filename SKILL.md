@@ -5,12 +5,12 @@ description: Implement a ticket, task, or bug completely and leave it ready for 
 
 # Implement ticket
 
-Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the feature-review skill. This skill adds only the planning, the fix rule, the round loop, and the handover. feature-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers".
+Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the feature-review skill. This skill adds only the planning, the fix rule, the round loop, and the handover. feature-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers". The one exception is the data-sharing question in section 2, which names the providers read from `models.yaml`.
 
 ## Ground rules
 
 - Never commit, check in, stash, shelve, push, or switch branches. Preserve unrelated uncommitted changes.
-- Code changes come from the implementer, through feature-review.
+- Code changes and the checks the implementer can run come from the implementer, through feature-review. While a round runs, only wait for its result. Do not build, test, or inspect the change in the workspace or in copies of it. Run the checks the plan gives the main session once, after the last round.
 - Keep one active Feature Review run. Reattach to the active run when its outcome is unknown.
 - Never run commands the workspace's instruction files reserve for the user, such as commands that change accounts, spend currency, or consume entitlements. List them in the handover instead.
 - Keep a JSON ticket ledger outside the workspace so it survives context compaction. Save the brief, each round's launch arguments and transcript, the full classified findings, and the corrections.
@@ -24,9 +24,16 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 ## 2. Plan and settle decisions
 
 1. Explore the code and write a short implementation plan: what changes where, and how it will be verified.
-2. List every decision the ticket, the code, and the instruction files do not settle, such as behavior, scope, error handling, user-visible text, or new error codes. Ask the user about each one, with the recommended option first. Settle small gaps yourself and record them as assumptions in the plan.
-3. Show the plan, decisions, and assumptions, and wait for the user's approval. Do not start round 1 before it.
-4. Write the **brief**, which every round reuses unchanged except for the dismissed-findings list:
+2. List each check in the plan with its exact command and who runs it. The implementer runs every check its sandbox allows. The main session runs checks that need host access the implementer's sandbox lacks, such as simulators, devices, local sockets, network access, or writes outside the workspace.
+3. List every decision the ticket, the code, and the instruction files do not settle, such as behavior, scope, error handling, user-visible text, or new error codes. Ask the user about each one, with the recommended option first. Settle small gaps yourself and record them as assumptions in the plan.
+4. Show the plan, decisions, and assumptions, and ask for everything round 1 needs in the same message. Read `models.yaml` in the selected Feature Review directory and name each distinct provider it uses. Ask:
+   - whether the plan, decisions, and assumptions are approved
+   - whether the brief, the workspace source, diffs, and test output may be sent to those providers
+   - for each implementer check that needs host access: grant the implementer full access for the rounds, or move the check to the main session
+
+   Wait for the answers. Do not start round 1 before them. Save them in the ticket ledger. When the user grants full access, set `FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS=full-access` in the launch environment of every round.
+5. Preflight the main-session checks. Run the cheapest form of each once, such as a device list or a version query, and request any escalation it needs now. If one fails, settle it with the user before round 1.
+6. Write the **brief**, which every round reuses unchanged except for its three findings lists:
 
    ```text
    Ticket:
@@ -38,7 +45,17 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
    Decisions made by the user (deliberate behavior, not defects):
    <decisions and approved assumptions>
 
+   Checks:
+   The implementer runs: <commands>
+   The main session runs these after the last round. Do not run them: <commands, or none>
+
    Findings the user dismissed (do not raise again):
+   <none yet>
+
+   Open findings already triaged (do not report again unless the change at their location makes them worse or new evidence appears):
+   <none yet>
+
+   Fixes made in the last round (reviewers: check each one):
    <none yet>
 
    Missing permissions:
@@ -116,6 +133,15 @@ Save both finding lists and the transcript in the ledger. Present every cross-ch
 5. **Round cap.** After round 3, if `Fix` is not empty, stop. Show the user the remaining findings and ask whether to run another round or hand over with them listed as not fixed.
 6. **Corrections.** Save the corrections in the ticket ledger before launch. For each issue to fix, give its location, evidence, impact, proposed fix, and any answers from the user.
 
+### Update the findings lists
+
+Before each fix round, rewrite two lists in the brief. Reviewers read the brief on every round, so they skip settled findings and check the latest fixes.
+
+- **Open findings already triaged.** Every finding from the rounds so far whose reason is `low_priority`, `peer_disputed`, or `peer_needs_evidence`, merged across rounds. Give its source IDs, current location, the issue in one sentence, and its votes. Leave out `not_cross_checked` findings, because no peer has assessed them.
+- **Fixes made in the last round.** Each `Fix` finding sent in this round's corrections: its source IDs, location, and the issue in one sentence.
+
+Save the brief in the ticket ledger before launch. Pass the updated brief as `-Feature` on every fix round.
+
 After saving the next round's brief or corrections, use the handled terminal `EventId` to reserve the next run. Repeated or stale events cannot reserve another run. The new reservation keeps the saved evidence root.
 
 ```bash
@@ -123,19 +149,23 @@ pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
   -Ledger '<round-state.json>' -Advance '<event ID>'
 ```
 
-## 4. Re-check the findings not fixed
+## 4. Run the main-session checks
+
+After the loop ends, run each check the plan gives the main session once against the final change. Record each command and result in the ticket ledger. If a check fails because of the change, add it to `Fix` with the command and its output as evidence, and run another round. That round counts toward the round cap. If a check cannot run, list it in the handover with the reason.
+
+## 5. Re-check the findings not fixed
 
 1. Merge genuine duplicates across rounds and keep all source finding IDs and votes, labeled by round.
 2. Drop findings that were obviously fixed: a later round fixed the same issue as a `Fix` finding, or a later implementer summary says it addressed it.
 3. Read the final code for each remaining finding. Drop those that no longer apply, and update the locations of the rest to the final code.
 
-## 5. Handover
+## 6. Handover
 
 Give the user only what matters now that the implementation is done:
 
 - **Changes.** What the change does and why, grouped by behavior and described as the final state. Build it from the implementer's summaries and the final code. Add one line on the checks that ran and any that could not, when that limits what was verified.
 - **Decisions.** The user's decisions, the implementer's assumptions that still hold in the final code, and the implementer's open questions for the human reviewer.
-- **Issues found and not fixed.** Each finding that survived section 4: location, the issue in one sentence, each reviewer's vote, and why it was not fixed (the median was a dispute, a request for evidence, or P3, it was not cross-checked, or the user dismissed it).
+- **Issues found and not fixed.** Each finding that survived section 5: location, the issue in one sentence, each reviewer's vote, and why it was not fixed (the median was a dispute, a request for evidence, or P3, it was not cross-checked, or the user dismissed it).
 - **Checks for you to run.** Only when there are any: commands the instruction files reserve for the user, each with the exact command, target account and environment, the expected state change, and how to verify it.
 
 End with one line saying the changes are uncommitted and ready to check in. Leave out the round history, findings fixed along the way, the file list, timelines, budgets, and transcripts.
@@ -146,4 +176,15 @@ Give detailed evidence separately when asked. Use the ticket ledger to report al
 
 For an authorized comparison, identify the installed and development implement-ticket revisions and any working tree changes. Keep the same installed Feature Review launcher, equivalent briefs, equivalent starting states, and the same host settings. Label each run by its actual coordination path and note any fallback or reattach. Record the UTC time before launch and when the main session has the usable round result. Keep these timing points and any user wait intervals in the ticket ledger. Report elapsed wall time for each run with the same boundaries, including provider wait. Use the transcript's workflow start and end times to show the intervals before and after the pipeline when those records exist. The round state's `ReservedAt`, `LaunchClaimedAt`, and `TerminalReceivedAt` help explain delays within the development workflow.
 
-For Desktop, report model calls, wall time, uncached and cached input, cache writes, output, and estimated cost before, during, and after the pipeline. Count each bounded wait return and record any extra monitoring calls. Use per-request usage or deltas from cumulative counters when reusing a session. Mark unavailable counters as unreported. For every Feature Review round, report provider model calls and costs by provider. Use the saved transcript report and request-level logs. Preserve notes about shared or cumulative usage and label recorded and estimated costs.
+For timing, tokens, and cost, run the debug report. It only reads files, so it costs no model tokens:
+
+```bash
+pwsh -NoProfile -File '<skill dir>/scripts/Get-TicketDebugReport.ps1' \
+  -Ledger '<round-state.json>' -HostSession '<coordinating session transcript>'
+```
+
+It reads the round ledger, each run's Feature Review report, and the coordinating session's transcript. It prints Markdown tables for the runs, their steps, and the coordinating session, with requests, turns, active time, tokens, and cost, then the totals. Show the tables as printed. Add only what the files cannot show, such as user wait intervals, pauses, and reattaches from the ticket ledger. Do not recompute the figures. Add `-Json` for the raw data.
+
+- **Coordinating session transcript.** On Codex, the `rollout-*-<thread ID>.jsonl` file under `~/.codex/sessions/<year>/<month>/<day>/` for the day the ticket started. The report adds the Codex subsessions that name it as their parent, such as approval reviews. In Claude Code, `~/.claude/projects/<project path with each / replaced by ->/<session ID>.jsonl`, and the report adds its subagent transcripts. Without `-HostSession`, the report covers only the Feature Review runs.
+- **Older ledgers.** A round ledger written before it kept a run history lists only the last run. Pass the earlier run IDs with `-RunId`. The ticket ledger has them.
+- **Costs.** Recorded provider costs where the provider records them, and estimates from Feature Review's `prices.json` otherwise. A Codex session on a ChatGPT plan bills the plan, so its figure is the equivalent API cost. The report names unpriced models.
