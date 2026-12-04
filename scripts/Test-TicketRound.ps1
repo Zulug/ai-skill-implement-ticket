@@ -605,6 +605,76 @@ param([guid]$RunId, [string]$EvidenceRoot, [int]$TimeoutSeconds)
         !(Test-Path -LiteralPath (Join-Path $evidence "$($first.RunId).attempts"))) `
         'A disconnect between claiming and starting the launcher allowed a second launch.'
 
+    $ledger = Join-Path $fixture 'three-reviewer-state.json'
+    $reserved = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $reviewDirectory | ConvertFrom-Json
+    $run = Get-ReviewRunPaths $reserved.RunId $reserved.EvidenceRoot
+    $lease = Start-ReviewRun $run $launch
+    try {
+        Write-ReviewRunStart $run $launch -ReviewerLetters @('a', 'b', 'c')
+        $outputs = [ordered]@{
+            implement = @{ status = 'implemented'; summary = 'Fixture complete'; assumptions = @(); questions = @() }
+        }
+        foreach ($letter in 'c', 'b', 'a') {
+            $outputs["review_$letter"] = @{ findings = @(
+                @{ id = "$($letter.ToUpperInvariant())1"; priority = 'P2'; location = 'fixture.ps1:1'
+                    evidence = 'Evidence'; impact = 'Impact'; proposed_fix = 'Correction' }
+            ) }
+        }
+        $outputs.cross_check_c = @{ assessments = @(
+            @{ peer_id = 'a/A1'; verdict = 'confirmed'; priority = 'P2'; rationale = 'Confirmed' }
+            @{ peer_id = 'b/B1'; verdict = 'confirmed'; priority = 'P3'; rationale = 'Low impact' }
+        ) }
+        $outputs.cross_check_b = @{ assessments = @(
+            @{ peer_id = 'a/A1'; verdict = 'confirmed'; priority = 'P1'; rationale = 'High impact' }
+            @{ peer_id = 'c/C1'; verdict = 'disputed'; rationale = 'Disputed' }
+        ) }
+        $outputs.cross_check_a = @{ assessments = @(
+            @{ peer_id = 'b/B1'; verdict = 'needs_evidence'; priority = 'P2'; rationale = 'Need a fixture'
+                evidence_to_check = 'A caller passes an empty string.'
+                if_found = 'Handle empty strings.'; if_not_found = 'Keep the existing behavior.' }
+            @{ peer_id = 'c/C1'; verdict = 'disputed'; rationale = 'Disputed' }
+        ) }
+        $outputs.triage = @{ issues = @(
+            New-FixtureIssue 'fix' 'a/A1'
+            New-FixtureIssue 'conditional' 'b/B1'
+            New-FixtureIssue 'disputed' 'c/C1'
+        ) }
+        foreach ($step in $outputs.Keys) {
+            Write-ReviewRunRecord $run 'node_start' @{ step = $step; execution = $binding }
+            Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step]; execution = $binding }
+        }
+        Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
+    } finally {
+        $lease.Dispose()
+    }
+
+    $payload = & $worker -Ledger $ledger -RunId $run.RunId -OutcomeOnly | ConvertFrom-Json
+    Assert-True ($payload.Completed -and !$payload.Problems.Count -and !$payload.MissingReviewOutputs.Count -and
+        $payload.Fix.Count -eq 1 -and $payload.FixIfEvidenceFound.Count -eq 1 -and $payload.NotFixed.Count -eq 1) `
+        'Three reviewers did not produce all three triaged outcomes.'
+    $fixed = $payload.Fix[0]
+    Assert-True ($fixed.Key -ceq 'fix' -and $fixed.Priority -ceq 'P2' -and
+        ($fixed.Votes -join ',') -ceq 'P2,P1,P2' -and
+        ($fixed.Assessments.Reviewer -join ',') -ceq 'cross_check_b,cross_check_c' -and
+        ($fixed.Assessments.Verdict -join ',') -ceq 'confirmed,confirmed') 'The fix lost votes or peer assessments.'
+    $conditional = $payload.FixIfEvidenceFound[0]
+    Assert-True ($conditional.Key -ceq 'conditional' -and $conditional.Priority -ceq 'P2' -and
+        ($conditional.Votes -join ',') -ceq 'P2,needs_evidence:P2,P3' -and
+        ($conditional.Assessments.Reviewer -join ',') -ceq 'cross_check_a,cross_check_c' -and
+        ($conditional.Assessments.Verdict -join ',') -ceq 'needs_evidence,confirmed') `
+        'The conditional fix lost votes or peer assessments.'
+    $disputed = $payload.NotFixed[0]
+    Assert-True ($disputed.Key -ceq 'disputed' -and $disputed.Priority -ceq 'dispute' -and
+        $disputed.Reason -ceq 'peer_disputed' -and ($disputed.Votes -join ',') -ceq 'P2,dispute,dispute' -and
+        ($disputed.Assessments.Reviewer -join ',') -ceq 'cross_check_a,cross_check_b' -and
+        ($disputed.Assessments.Verdict -join ',') -ceq 'disputed,disputed') `
+        'The disputed issue lost its median, reason, votes, or peer assessments.'
+    $debug = & $debugReport -Ledger $ledger -Json | ConvertFrom-Json
+    $stepOrder = $debug.Steps.Step -join ','
+    Assert-True ($stepOrder -ceq 'implement,review_a,review_b,review_c,cross_check_a,cross_check_b,cross_check_c,triage') `
+        "Unexpected debug step order '$stepOrder'."
+
     'Ticket round integration tests passed.'
 } finally {
     foreach ($job in $jobs) { Remove-Job -Job $job -Force }

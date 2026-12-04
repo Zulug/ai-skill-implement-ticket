@@ -156,7 +156,16 @@ foreach ($id in $ids) {
 }
 $runs = @($runs | Sort-Object { if ($_.StartedAt) { [datetimeoffset]$_.StartedAt } else { [datetimeoffset]::MaxValue } })
 $order = @($runs | ForEach-Object RunId)
-$steps = @($steps | Sort-Object { $order.IndexOf($_.RunId) }, { [array]::IndexOf(@('implement', 'continue', 'review_a', 'review_b', 'cross_check_a', 'cross_check_b', 'triage'), $_.Step) })
+$steps = @($steps | Sort-Object { $order.IndexOf($_.RunId) }, {
+    switch -Wildcard ($_.Step) {
+        'implement' { 0 }
+        'continue' { 0 }
+        'review_*' { 1 }
+        'cross_check_*' { 2 }
+        'triage' { 3 }
+        default { 4 }
+    }
+}, { $_.Step })
 # Runs are numbered in start order. A run's requests are its steps' requests, when any step reports them.
 foreach ($run in $runs) {
     $number = [array]::IndexOf($order, $run.RunId) + 1

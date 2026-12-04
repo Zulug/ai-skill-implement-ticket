@@ -39,7 +39,7 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
    * implementer blocked → ask the user, save the answers, and run the next round with the answers in corrections. For a missing permission, retry after the user grants it in the host or provider settings and confirms.
    * use `Get-RoundFindings.ps1` to route Feature Review's outcomes into `Fix`, `FixIfEvidenceFound`, and `NotFixed`. Resolved issues leave the open lists. `Discarded` contains resolved issues whose implementer evidence result was `not_found`.
    * if triage is missing or unusable, keep the last usable triage as the handover reference. Use the unmerged findings and carry forward open fixes and conditional fixes from the ledger as pending verification.
-   * show issues and any suspected false-positive flags in progress. The flags leave the outcomes in effect.
+   * show issues with every vote, each assessment's reviewer and verdict, and any suspected false-positive flags in progress. The flags leave the outcomes in effect.
    * record user dismissals by issue key in the ticket ledger. Leave them out of corrections and report them under `NotFixed` with reason `dismissed_by_user`.
 * if either fix list or the pending verification list has issues after user dismissals:
    * after round 3, ask whether to run another round or hand over with the remaining issues open
@@ -48,7 +48,7 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
    * launch and wait for the next round with the same brief, the new run ID, and the corrections. Feature Review carries the earlier open issues and checks the fixes.
 * when both fix lists and the pending verification list are empty or the user chooses handover:
    * use the implementer's summaries, assumptions, and questions, the triage output, and user decisions
-   * list open issues from the last usable triage with votes and reasons. Include suspected false-positive flags.
+   * list open issues from the last usable triage with every vote, each assessment's reviewer and verdict, and the disposition reason. Include suspected false-positive flags.
    * list discarded issues with the implementer's evidence and triage's note. Use the latest triage-confirmed disposition by key. Keep discards superseded by a reopening in the ledger for debug history.
    * if the final round returned unmerged findings, label the earlier open issues and discards as the last triage-confirmed state, unverified against the final round. Show the unmerged findings and any pending actionable issues from intervening unmerged rounds separately as unreconciled. Earlier `NotFixed` entries appear in the handover and do not trigger another round.
    * list the checks for the user to run, including host checks the implementer lacked access to run
@@ -66,7 +66,7 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
 * [D] input: the round ledger, optional earlier run IDs, and the coordinating session's transcript (Codex rollout or Claude Code session)
 * [D] reads each run's Feature Review report, and the coordinating session's effort, requests, turns, tokens, and subsessions
 * [D] reads each step's effort from the run transcript, and counts its model requests from the step's Claude output or the Codex session rollout under `~/.codex/sessions`
-* [D] prints Markdown tables of runs (numbered in start order), steps (`<run> · <step>`, with effort and requests, including triage after both cross-checks), the coordinating session, and totals, with recorded or estimated costs from feature-review's `prices.json`. `-Json` also gives each step's cost basis
+* [D] prints Markdown tables of runs (numbered in start order), steps (`<run> · <step>`, with effort and requests), the coordinating session, and totals. Implementation comes first, followed by reviews, cross-checks, and triage. Reviews and cross-checks each sort by reviewer letter. The tables show recorded or estimated costs from feature-review's `prices.json`. `-Json` also gives each step's cost basis.
 * [D] reads files only, so it costs no model tokens
 
 ## Records
@@ -79,7 +79,7 @@ Takes a ticket to an uncommitted change that is ready for human review. It plans
 
 ## Verification
 
-Run `pwsh -NoProfile -File scripts/Test-TicketRound.ps1` for local tests. The tests cover triaged and unmerged findings, conditional fixes, triage cost, terminal result delivery, startup and review failures, and reattaching to a process after timed and interrupted waits. See the [Desktop monitoring verification report](docs/desktop-monitoring-verification.md) for the two-arm Avalonia benchmark, the historical Jellyfin baseline, and the local Desktop wait check.
+Run `pwsh -NoProfile -File scripts/Test-TicketRound.ps1` for local tests. The tests cover vote routing and step order for a reviewer set larger than the default, triaged and unmerged findings, conditional fixes, triage cost, terminal result delivery, startup and review failures, and reattaching to a process after timed and interrupted waits. See the [Desktop monitoring verification report](docs/desktop-monitoring-verification.md) for the two-arm Avalonia benchmark, the historical Jellyfin baseline, and the local Desktop wait check.
 
 ## Status
 
