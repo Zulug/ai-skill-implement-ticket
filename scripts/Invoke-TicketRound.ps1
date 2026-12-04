@@ -95,7 +95,9 @@ $response = [ordered]@{
     MissingReviewOutputs = @()
     Implementer = $null
     Fix = @()
+    FixIfEvidenceFound = @()
     NotFixed = @()
+    Discarded = @()
 }
 
 function Test-LauncherExitedBeforeLaunch {
@@ -146,7 +148,7 @@ try {
             $report = & (Join-Path $PSScriptRoot 'Get-RoundFindings.ps1') -Transcript $transcript `
                 -Workspace $round.Workspace -FeatureReviewDirectory $review | ConvertFrom-Json
             if ($report.RunId -cne $runKey) { throw "The report has a different run ID. Inspect $transcript" }
-            foreach ($field in 'Completed', 'Problems', 'MissingReviewOutputs', 'Implementer', 'Fix', 'NotFixed') {
+            foreach ($field in 'Completed', 'Problems', 'MissingReviewOutputs', 'Implementer', 'Fix', 'FixIfEvidenceFound', 'NotFixed', 'Discarded') {
                 $response[$field] = $report.$field
             }
         } elseif ($record.RunId -ceq $runKey) {

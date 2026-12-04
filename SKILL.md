@@ -1,19 +1,19 @@
 ---
 name: implement-ticket
-description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has feature-review implement and review it, loops implementer fixes and reviews until no finding the reviewers' median vote rates P0–P2 remains, asks the user how to proceed when fixes stop making progress, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
+description: Implement a ticket, task, or bug completely and leave it ready for human review. Plans the work, settles every open decision with the user, has feature-review implement and review it, loops implementer fixes and reviews until no unconditional or conditional fix remains, asks the user how to proceed when fixes stop making progress, and hands over the changes, decisions, and unfixed findings. Use when the user asks to implement, fix, or complete a ticket, task, or bug end to end, or invokes implement-ticket.
 ---
 
 # Implement ticket
 
-Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the feature-review skill. This skill adds only the planning, the fix rule, the round loop, and the handover. feature-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers". The one exception is the data-sharing question in section 2, which names the providers read from `models.yaml`.
+Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the feature-review skill. This skill adds the planning, the round loop, and the handover. feature-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers". The one exception is the data-sharing question in section 2, which names the providers read from `models.yaml`.
 
 ## Ground rules
 
 - Never commit, check in, stash, shelve, push, or switch branches. Preserve unrelated uncommitted changes.
-- Code changes and the checks the implementer can run come from the implementer, through feature-review. While a round runs, only wait for its result. Do not build, test, or inspect the change in the workspace or in copies of it. Run the checks the plan gives the main session once, after the last round.
+- From the brief onward, the coordinator only routes the work. Reserve, launch, and wait for rounds, use the round scripts to classify findings, send corrections, ask the user, and hand over. Never read code, build, test, or run commands other than the round scripts.
 - Keep one active Feature Review run. Reattach to the active run when its outcome is unknown.
 - Never run commands the workspace's instruction files reserve for the user, such as commands that change accounts, spend currency, or consume entitlements. List them in the handover instead.
-- Keep a JSON ticket ledger outside the workspace so it survives context compaction. Save the brief, each round's launch arguments and transcript, the full classified findings, and the corrections.
+- Keep a JSON ticket ledger outside the workspace so it survives context compaction. Save the brief, each round's launch arguments and transcript, the implementer's report, the classified findings, dismissed issue keys, and the corrections.
 
 ## 1. Understand the ticket
 
@@ -24,16 +24,16 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 ## 2. Plan and settle decisions
 
 1. Explore the code and write a short implementation plan: what changes where, and how it will be verified.
-2. List each check in the plan with its exact command and who runs it. The implementer runs every check its sandbox allows. The main session runs checks that need host access the implementer's sandbox lacks, such as simulators, devices, local sockets, network access, or writes outside the workspace.
-3. List every decision the ticket, the code, and the instruction files do not settle, such as behavior, scope, error handling, user-visible text, or new error codes. Ask the user about each one, with the recommended option first. Settle small gaps yourself and record them as assumptions in the plan.
-4. Show the plan, decisions, and assumptions, and ask for everything round 1 needs in the same message. Read `models.yaml` in the selected Feature Review directory and name each distinct provider it uses. Ask:
+2. Resolve and read the Feature Review skill for workspace, launch, monitoring, and evidence requirements. Run `pwsh -NoProfile -File '<skill dir>/scripts/Get-FeatureReviewDirectory.ps1' -PreferInstalled`. This selects the installed Feature Review skill when available and supports a sibling development checkout. Use the selected copy throughout the ticket. Use the installed launcher for dogfooding.
+3. List each check in the plan with its exact command and who runs it. The implementer runs every check its sandbox allows. The implementer runs checks that need host access when the user grants full access. Otherwise list those checks in the handover under **Checks for you to run**.
+4. List every decision the ticket, the code, and the instruction files do not settle, such as behavior, scope, error handling, user-visible text, or new error codes. Ask the user about each one, with the recommended option first. Settle small gaps yourself and record them as assumptions in the plan.
+5. Show the plan, decisions, and assumptions, and ask for everything round 1 needs in the same message. Read `models.yaml` in the selected Feature Review directory and name each distinct provider it uses. Ask:
    - whether the plan, decisions, and assumptions are approved
    - whether the brief, the workspace source, diffs, and test output may be sent to those providers
-   - for each implementer check that needs host access: grant the implementer full access for the rounds, or move the check to the main session
+   - whether to grant the implementer full access for the rounds to run the listed host checks
 
    Wait for the answers. Do not start round 1 before them. Save them in the ticket ledger. When the user grants full access, set `FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS=full-access` in the launch environment of every round.
-5. Preflight the main-session checks. Run the cheapest form of each once, such as a device list or a version query, and request any escalation it needs now. If one fails, settle it with the user before round 1.
-6. Write the **brief**, which every round reuses unchanged except for its three findings lists:
+6. Write the **brief**. Reuse it unchanged in every round.
 
    ```text
    Ticket:
@@ -47,16 +47,7 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
    Checks:
    The implementer runs: <commands>
-   The main session runs these after the last round. Do not run them: <commands, or none>
-
-   Findings the user dismissed (do not raise again):
-   <none yet>
-
-   Open findings already triaged (do not report again unless the change at their location makes them worse or new evidence appears):
-   <none yet>
-
-   Fixes made in the last round (reviewers: check each one):
-   <none yet>
+   The user runs these checks. Do not run them: <commands, or none>
 
    Missing permissions:
    If the sandbox or a permission rule blocks a command the plan needs, stop. Examples are a restore, build, or test that needs network access, writes outside the workspace, or a local socket. Return status blocked with one question that names the command, the error, and the permission it needs. Do not work around the denial.
@@ -64,9 +55,7 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 
 ## 3. Round loop
 
-Read the Feature Review skill for workspace, launch, monitoring, and evidence requirements. Run each round to completion in one PowerShell process. Handle its compact result in the main session before reserving another round.
-
-Run `pwsh -NoProfile -File '<skill dir>/scripts/Get-FeatureReviewDirectory.ps1' -PreferInstalled`. This selects the installed Feature Review skill when available and supports a sibling development checkout. Read and use the selected copy throughout the ticket. Use the installed launcher for dogfooding.
+Run each round to completion in one PowerShell process. Handle its compact result before reserving another round.
 
 ### Reserve a round
 
@@ -88,7 +77,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
   -Ledger '<round-state.json>' -RunId '<run ID>' -Launch -Feature '<approved brief>'
 ```
 
-For a fix round, add `-ContinueFrom '<latest implementer transcript>' -Corrections '<corrections>'`. Use the transcript of the latest implementation or continuation. A review-only run has no implementer. Pass multiline arguments through the host's argument API or quote them as literal values for its shell.
+For a fix round or an answered implementer blocker, add `-ContinueFrom '<latest implementer transcript>' -Corrections '<corrections>'`. Use the transcript of the latest implementation or continuation and pass the same brief as `-Feature`. A review-only run has no implementer. Pass multiline arguments through the host's argument API or quote them as literal values for its shell.
 
 The helper claims launch under the ledger lock, runs the existing Feature Review launcher, records the terminal event, and emits one compact JSON line. A claim survives a crash or disconnect. Use the saved launch arguments again only if the host confirms the launch task was never submitted and there is no claim or launch evidence.
 
@@ -105,7 +94,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
   -Ledger '<round-state.json>' -RunId '<run ID>' -WaitSeconds 55 -OutcomeOnly
 ```
 
-Handle the helper's compact JSON when the run reaches a terminal event or a blocker. It includes the run and event IDs, terminal status, transcript and evidence paths, problems, missing outputs, implementer details including questions, and both `Fix` and `NotFixed` with source IDs, votes, and assessments. Keep the raw launcher log, prompts, and provider output in the evidence root. The launcher log is at `<evidence root>/<run ID>.coordination/launcher.log`. Feature Review creates `<evidence root>/<run ID>/` for the transcript, terminal event, and step evidence.
+Handle the helper's compact JSON when the run reaches a terminal event or a blocker. It includes the run and event IDs, terminal status, transcript and evidence paths, problems, missing outputs, implementer details including questions, and the `Fix`, `FixIfEvidenceFound`, `NotFixed`, and `Discarded` lists. Keep the raw launcher log, prompts, and provider output in the evidence root. The launcher log is at `<evidence root>/<run ID>.coordination/launcher.log`. Feature Review creates `<evidence root>/<run ID>/` for the transcript, terminal event, and step evidence.
 
 A saved event or `terminal.json` can recover the same compact result. The ledger accepts repeated events for the active run and ignores stale events. Key saved findings and progress by `EventId` so repeated delivery can finish handling without duplicating them.
 
@@ -122,51 +111,35 @@ pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
 
 ### Handle the outcome
 
-`Fix` lists the findings whose `Priority` is P0–P2. That priority is the median of the reviewers' votes: the finder's proposed priority and each peer's verdict, with disputes and requests for evidence ranked below P3. `NotFixed` lists the rest with a `Reason`: `peer_disputed`, `peer_needs_evidence`, `low_priority` (the median is P3), or `not_cross_checked`.
+`Get-RoundFindings.ps1` routes Feature Review's outcomes. `Fix` contains `fix` issues. `FixIfEvidenceFound` contains `fix_if_evidence_found` issues. `NotFixed` contains `not_fixed` issues with a reason: `low_priority`, `peer_disputed`, `peer_needs_evidence`, or `not_cross_checked`. Resolved issues leave the open lists. `Discarded` contains resolved issues whose implementer evidence result was `not_found`.
 
-Save both finding lists and the transcript in the ledger. Present every cross-checked finding in progress, including confirmed findings below the fix threshold, disputes, and requests for evidence. Include the location, evidence, impact, proposed fix, disposition, and all source IDs and votes. Group genuine duplicates by the underlying issue and retain each source's assessment and classification. Show available unassessed findings with their reason. Present the findings as progress separately from any questions that need a user decision.
+Save the lists, implementer report, and transcript in the ledger. Record whether each review round had usable triage. Apply recorded user dismissals before reporting progress. Present the reported issues with their location, evidence, impact, proposed fix, disposition, source IDs, and votes. Show carried issues as pending verification. Include any `SuspectedFalsePositive` flag with its reason and evidence. The flag leaves the issue's outcome in effect. Show available unassessed findings with their reason.
 
-1. **Failure or lost evidence.** Stop if the event is `failed`, the helper returns `launch_failed` or `missing_evidence`, or the report shows incomplete review evidence. Mark any available findings from that round as partial. Give the failure message, relevant problems, missing steps or files, and exact paths to inspect. Use the terminal event and launcher log if the report is unavailable. Give the next action the evidence supports.
-2. **Blocked implementer.** If `Implementer.Status` is `blocked`, give its summary, exact transcript path, and questions for the user. Save the answers and reserve the retry as described below. If the implementer is missing a permission, ask the user to grant it in the host or provider settings. Retry after the user confirms. Never change those settings yourself. For round 1, add the answers to the brief. For a later round, continue from the blocked run and add the answers to the corrections.
-3. **Done?** If `Fix` is empty, leave the loop.
-4. **Check each `Fix` finding against the code.** Fix genuine duplicates together and keep their original votes in the ledger. If you are convinced a finding is wrong although the reviewers agree, ask the user whether to fix or dismiss it. Add a dismissed finding to the brief's dismissed list and to the ledger with the reason `dismissed_by_user`. If a fix needs a decision the brief does not settle, ask the user and add the answer to the brief's decisions.
-5. **Round cap.** After round 3, if `Fix` is not empty, stop. Show the user the remaining findings and ask whether to run another round or hand over with them listed as not fixed.
-6. **Corrections.** Save the corrections in the ticket ledger before launch. For each issue to fix, give its location, evidence, impact, proposed fix, and any answers from the user.
+1. **Failure or lost evidence.** Stop if the event is `failed`, the helper returns `launch_failed` or `missing_evidence`, or the report has missing review outputs. Mark any available findings from that round as partial. Give the failure message, relevant problems, missing steps or files, and exact paths to inspect. Use the terminal event and launcher log if the report is unavailable. Give the next action the evidence supports. If `Problems` says Feature Review returned unmerged findings because triage was missing or unusable, report the problem and use those findings. Keep the last usable triage in the ledger as the reference for the handover. Carry forward the previous review round's open `Fix` and `FixIfEvidenceFound` entries, including any issues it carried forward. Keep them pending verification by `Key` and save them in the ledger. Use the next usable triage result to replace the pending list.
+2. **Blocked implementer.** If `Implementer.Status` is `blocked`, give its summary, exact transcript path, and questions for the user. Save the answers and reserve the retry as described below. If the implementer is missing a permission, ask the user to grant it in the host or provider settings. Retry after the user confirms. Never change those settings yourself. Continue from the blocked run and include the answers in corrections.
+3. **User decisions.** Ask the user about decisions the reported issues need. Record dismissed issues by `Key` in the ticket ledger. Leave them out of corrections and report them from then on under `NotFixed` with reason `dismissed_by_user`. Keep their reported details and votes in the ledger for the handover.
+4. **Done?** Leave the loop when both fix lists and the pending verification list are empty after user dismissals. A conditional issue stops counting once triage marks it resolved.
+5. **Round cap.** After round 3, if either fix list or the pending verification list has issues, show the user what remains and ask whether to run another round or hand over with those issues open.
+6. **Corrections.** Include any user answers. For each `Fix` issue, include `Key`, `SourceIds`, location, evidence, impact, and proposed fix. For each `FixIfEvidenceFound` issue, include `Outcome`, `Key`, `SourceIds`, `Votes`, and every `EvidenceChecks` entry, including `EvidenceToCheck`, `IfFound`, `IfNotFound`, and `Priority`. Include carried issues with the same fields and mark them pending verification. Qualify earlier local source IDs with their original run ID.
 
-### Update the findings lists
-
-Before each fix round, rewrite two lists in the brief. Reviewers read the brief on every round, so they skip settled findings and check the latest fixes.
-
-- **Open findings already triaged.** Every finding from the rounds so far whose reason is `low_priority`, `peer_disputed`, or `peer_needs_evidence`, merged across rounds. Give its source IDs, current location, the issue in one sentence, and its votes. Leave out `not_cross_checked` findings, because no peer has assessed them.
-- **Fixes made in the last round.** Each `Fix` finding sent in this round's corrections: its source IDs, location, and the issue in one sentence.
-
-Save the brief in the ticket ledger before launch. Pass the updated brief as `-Feature` on every fix round.
-
-After saving the next round's brief or corrections, use the handled terminal `EventId` to reserve the next run. Repeated or stale events cannot reserve another run. The new reservation keeps the saved evidence root.
+Save the corrections in the ticket ledger before launch. Use the handled terminal `EventId` to reserve the next run. Repeated or stale events cannot reserve another run. The new reservation keeps the saved evidence root.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
   -Ledger '<round-state.json>' -Advance '<event ID>'
 ```
 
-## 4. Run the main-session checks
+## 4. Handover
 
-After the loop ends, run each check the plan gives the main session once against the final change. Record each command and result in the ticket ledger. If a check fails because of the change, add it to `Fix` with the command and its output as evidence, and run another round. That round counts toward the round cap. If a check cannot run, list it in the handover with the reason.
+Use the implementer's report and triage output to give the user what matters now:
 
-## 5. Re-check the findings not fixed
+- **Changes.** Use the implementer's `Summary` from each round to describe the final behavior. Include the checks the implementer reported running and any limits it reported.
+- **Decisions.** Include the user's decisions and the implementer's `Assumptions` and `Questions` that still apply.
+- **Issues found and not fixed.** Use the last usable triage and the ledger's user dismissals. Give each issue's location, a short description, each reviewer's vote, and its disposition and reason. Include any `SuspectedFalsePositive` reason and evidence for the reported issues.
+- **Discarded issues.** Use the latest triage-confirmed disposition for each `Key`. Read the ledger in round order through the last usable triage. Keep the latest `Discarded` entry until later triage reports the key open again. Keep superseded discards in the ledger for debug history. For each remaining discard, give the issue's key, location, the implementer's evidence, and triage's note.
+- **Checks for you to run.** List the exact commands reserved for the user in the plan, including host checks the implementer lacked access to run. Include the target environment and, where applicable, the account, expected state change, and how to verify it.
 
-1. Merge genuine duplicates across rounds and keep all source finding IDs and votes, labeled by round.
-2. Drop findings that were obviously fixed: a later round fixed the same issue as a `Fix` finding, or a later implementer summary says it addressed it.
-3. Read the final code for each remaining finding. Drop those that no longer apply, and update the locations of the rest to the final code.
-
-## 6. Handover
-
-Give the user only what matters now that the implementation is done:
-
-- **Changes.** What the change does and why, grouped by behavior and described as the final state. Build it from the implementer's summaries and the final code. Add one line on the checks that ran and any that could not, when that limits what was verified.
-- **Decisions.** The user's decisions, the implementer's assumptions that still hold in the final code, and the implementer's open questions for the human reviewer.
-- **Issues found and not fixed.** Each finding that survived section 5: location, the issue in one sentence, each reviewer's vote, and why it was not fixed (the median was a dispute, a request for evidence, or P3, it was not cross-checked, or the user dismissed it).
-- **Checks for you to run.** Only when there are any: commands the instruction files reserve for the user, each with the exact command, target account and environment, the expected state change, and how to verify it.
+If the final review returned unmerged findings, present the open issues and remaining discards from the ledger as the **last triage-confirmed state**. Label those dispositions unverified against the final round, including open `NotFixed` issues with their votes and reasons. The carried `NotFixed` entries do not count toward another round. Show the final unmerged findings and any carried actionable issues from intervening unmerged rounds separately, and say reconciliation is pending. Apply user dismissals throughout. If no round had usable triage, say so and show the unreconciled findings.
 
 End with one line saying the changes are uncommitted and ready to check in. Leave out the round history, findings fixed along the way, the file list, timelines, budgets, and transcripts.
 
@@ -174,7 +147,7 @@ End with one line saying the changes are uncommitted and ready to check in. Leav
 
 Give detailed evidence separately when asked. Use the ticket ledger to report all findings by round, including those fixed, with their original IDs, votes, and disposition. Give the run IDs, transcripts, and exact paths to evidence for failures or blockers.
 
-For an authorized comparison, identify the installed and development implement-ticket revisions and any working tree changes. Keep the same installed Feature Review launcher, equivalent briefs, equivalent starting states, and the same host settings. Label each run by its actual coordination path and note any fallback or reattach. Record the UTC time before launch and when the main session has the usable round result. Keep these timing points and any user wait intervals in the ticket ledger. Report elapsed wall time for each run with the same boundaries, including provider wait. Use the transcript's workflow start and end times to show the intervals before and after the pipeline when those records exist. The round state's `ReservedAt`, `LaunchClaimedAt`, and `TerminalReceivedAt` help explain delays within the development workflow.
+For an authorized comparison, record the installed and development implement-ticket revisions and any working tree changes during planning. Keep the same installed Feature Review launcher, equivalent briefs, equivalent starting states, and the same host settings. Label each run by its actual coordination path and note any fallback or reattach. Record the UTC time before launch and when the main session has the usable round result. Keep these timing points and any user wait intervals in the ticket ledger. Report elapsed wall time for each run with the same boundaries, including provider wait. Use the transcript's workflow start and end times to show the intervals before and after the pipeline when those records exist. The round state's `ReservedAt`, `LaunchClaimedAt`, and `TerminalReceivedAt` help explain delays within the development workflow.
 
 For timing, tokens, and cost, run the debug report. It only reads files, so it costs no model tokens:
 
@@ -183,7 +156,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Get-TicketDebugReport.ps1' \
   -Ledger '<round-state.json>' -HostSession '<coordinating session transcript>'
 ```
 
-It reads the round ledger, each run's Feature Review report, and the coordinating session's transcript. It prints Markdown tables for the runs, their steps, and the coordinating session, with model, effort, requests, turns, active time, tokens, and cost, then the totals. Runs are numbered in start order, and each step is labeled `<run> · <step>`. Show the tables as printed. Add only what the files cannot show, such as user wait intervals, pauses, and reattaches from the ticket ledger. Do not recompute the figures. Add `-Json` for the raw data.
+It reads the round ledger, each run's Feature Review report, and the coordinating session's transcript. It prints Markdown tables for the runs, their steps (including triage), and the coordinating session, with model, effort, requests, turns, active time, tokens, and cost, then the totals. Runs are numbered in start order, and each step is labeled `<run> · <step>`. Show the tables as printed. Add only what the files cannot show, such as user wait intervals, pauses, and reattaches from the ticket ledger. Do not recompute the figures. Add `-Json` for the raw data.
 
 - **Coordinating session transcript.** On Codex, the `rollout-*-<thread ID>.jsonl` file under `~/.codex/sessions/<year>/<month>/<day>/` for the day the ticket started. The report adds the Codex subsessions that name it as their parent, such as approval reviews. In Claude Code, `~/.claude/projects/<project path with each / replaced by ->/<session ID>.jsonl`, and the report adds its subagent transcripts. Without `-HostSession`, the report covers only the Feature Review runs.
 - **Older ledgers.** A round ledger written before it kept a run history lists only the last run. Pass the earlier run IDs with `-RunId`. The ticket ledger has them.

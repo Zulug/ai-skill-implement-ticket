@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 $ticketRound = Join-Path $PSScriptRoot 'Update-TicketRound.ps1'
 $worker = Join-Path $PSScriptRoot 'Invoke-TicketRound.ps1'
 $findings = Join-Path $PSScriptRoot 'Get-RoundFindings.ps1'
+$debugReport = Join-Path $PSScriptRoot 'Get-TicketDebugReport.ps1'
 $reviewScripts = Join-Path (& (Join-Path $PSScriptRoot 'Get-FeatureReviewDirectory.ps1') -PreferInstalled:$PreferInstalled) 'scripts'
 . (Join-Path $reviewScripts 'ReviewRun.ps1')
 $watch = Join-Path $reviewScripts 'Watch-ReviewRun.ps1'
@@ -30,6 +31,14 @@ function Assert-RetryRejected([string]$LedgerPath, [string]$RunId) {
         $rejected = $_.Exception.Message -like 'A retry requires a recorded setup failure*'
     }
     Assert-True $rejected "Run $RunId was not rejected as unsafe to retry."
+}
+
+function New-FixtureIssue([string]$Key, [string[]]$SourceIds) {
+    @{
+        Key = $Key; SourceIds = $SourceIds; Status = 'new'; Location = 'fixture.ps1:3'
+        Evidence = 'Triage evidence'; Impact = 'Triage impact'; ProposedFix = 'Triage fix'
+        TriageNote = 'Triage reviewed the source findings.'
+    }
 }
 
 try {
@@ -75,21 +84,38 @@ try {
 
         $outputs = [ordered]@{
             implement = @{ status = 'implemented'; summary = 'Fixture complete'; assumptions = @(); questions = @() }
-            review_a = @{ findings = @(@{ id = 'A1'; priority = 'P2'; location = 'fixture.ps1:1'; evidence = 'Evidence'
-                    impact = 'Impact'; proposed_fix = 'Correction' }) }
-            review_b = @{ findings = @(foreach ($id in 'B1', 'B2', 'B3', 'B4') {
+            review_a = @{ findings = @(foreach ($id in 'A1', 'A2') {
+                @{ id = $id; priority = 'P2'; location = 'fixture.ps1:1'; evidence = 'Evidence'
+                    impact = 'Impact'; proposed_fix = 'Correction' }
+            }) }
+            review_b = @{ findings = @(foreach ($id in 'B1', 'B2', 'B3', 'B4', 'B5') {
                 @{ id = $id; priority = 'P2'; location = 'fixture.ps1:2'; evidence = 'Evidence'
                     impact = 'Impact'; proposed_fix = 'Correction' }
             }) }
             cross_check_a = @{ assessments = @(
                 @{ peer_id = 'B1'; verdict = 'confirmed'; priority = 'P3'; rationale = 'Low impact' }
                 @{ peer_id = 'B2'; verdict = 'disputed'; rationale = 'Disputed' }
-                @{ peer_id = 'B3'; verdict = 'needs_evidence'; rationale = 'Need a fixture' }
+                @{ peer_id = 'B3'; verdict = 'needs_evidence'; priority = 'P2'; rationale = 'Need a fixture'
+                    evidence_to_check = 'A caller passes an empty string.'
+                    if_found = 'Handle empty strings.'; if_not_found = 'Keep the existing behavior.' }
+                @{ peer_id = 'B5'; verdict = 'needs_evidence'; priority = 'P3'; rationale = 'Low impact even with evidence' }
             ) }
-            cross_check_b = @{ assessments = @(@{ peer_id = 'A1'; verdict = 'confirmed'; priority = 'P1'; rationale = 'Confirmed' }) }
+            cross_check_b = @{ assessments = @(
+                @{ peer_id = 'A1'; verdict = 'confirmed'; priority = 'P1'; rationale = 'Confirmed' }
+                @{ peer_id = 'A2'; verdict = 'confirmed'; priority = 'P2'; rationale = 'Confirmed duplicate' }
+            ) }
         }
-        foreach ($step in $outputs.Keys) {
-            Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step] }
+        $merged = New-FixtureIssue 'merged' @('a/A1', 'a/A2')
+        $merged.SuspectedFalsePositive = @{ Reason = 'Another caller may handle this.'; Evidence = 'fixture.ps1:5' }
+        $issues = @($merged; foreach ($id in 'B1', 'B2', 'B3', 'B4', 'B5') { New-FixtureIssue $id "b/$id" })
+        $binding = @{ binding = @{ provider = 'codex'; model = @{ requested = 'fixture-model' }; effort = 'medium' } }
+        $recordedCosts = @{ cross_check_a = 0.1; cross_check_b = 0.2; triage = 0.3 }
+        foreach ($step in @($outputs.Keys) + 'triage') {
+            $output = if ($step -eq 'triage') { @{ issues = $issues } } else { $outputs[$step] }
+            Write-ReviewRunRecord $run 'node_start' @{ step = $step; execution = $binding }
+            Write-ReviewRunRecord $run 'node_complete' @{
+                step = $step; output = $output; execution = $binding; cost_usd = $recordedCosts[$step]
+            }
         }
         Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
     } finally {
@@ -104,12 +130,31 @@ try {
     $recorded = & $ticketRound -Ledger $ledger | ConvertFrom-Json
     Assert-True (@($compact).Count -eq 1 -and $payload.State -ceq 'terminal' -and $payload.TerminalStatus -ceq 'findings_ready' -and
         $payload.EventId -ceq $finished.Event.EventId -and $payload.Transcript -ceq $run.Transcript -and
-        $payload.Fix[0].Id -ceq 'a/A1' -and ($payload.Fix[0].Votes -join ',') -ceq 'P2,P1' -and
-        $payload.Fix[0].Assessments[0].Reviewer -ceq 'review_b' -and $payload.NotFixed.Count -eq 4 -and
-        ($payload.NotFixed.Id -join ',') -ceq 'b/B1,b/B2,b/B3,b/B4' -and
-        ($payload.NotFixed.Reason -join ',') -ceq 'low_priority,peer_disputed,peer_needs_evidence,not_cross_checked' -and
-        $payload.NotFixed[2].Assessments[0].Rationale -ceq 'Need a fixture' -and $recorded.TerminalReceivedAt) `
-        'The compact return lost run evidence or classified source findings.'
+        $payload.Completed -and !$payload.Problems.Count -and !$payload.MissingReviewOutputs.Count -and $recorded.TerminalReceivedAt) `
+        'The compact return lost run evidence or the triage output.'
+    $fixed = $payload.Fix[0]
+    Assert-True ($payload.Fix.Count -eq 1 -and $fixed.Key -ceq 'merged' -and $fixed.Status -ceq 'new' -and
+        $fixed.Outcome -ceq 'fix' -and $fixed.Priority -ceq 'P2' -and ($fixed.SourceIds -join ',') -ceq 'a/A1,a/A2' -and
+        ($fixed.Votes -join ',') -ceq 'P2,P1,P2,P2' -and $fixed.Assessments[0].Reviewer -ceq 'cross_check_b' -and
+        $fixed.SuspectedFalsePositive.Reason -ceq $merged.SuspectedFalsePositive.Reason -and
+        $fixed.SuspectedFalsePositive.Evidence -ceq $merged.SuspectedFalsePositive.Evidence -and
+        $fixed.TriageNote -ceq $merged.TriageNote) 'The merged fix lost triage fields, assessments, or votes.'
+    $conditional = $payload.FixIfEvidenceFound[0]
+    $check = $conditional.EvidenceChecks[0]
+    Assert-True ($payload.FixIfEvidenceFound.Count -eq 1 -and $conditional.Key -ceq 'B3' -and
+        $conditional.Outcome -ceq 'fix_if_evidence_found' -and $conditional.SourceIds[0] -ceq 'b/B3' -and
+        ($conditional.Votes -join ',') -ceq 'P2,needs_evidence:P2' -and $conditional.EvidenceChecks.Count -eq 1 -and
+        $check.SourceId -ceq 'b/B3' -and $check.Reviewer -ceq 'cross_check_a' -and $check.Priority -ceq 'P2' -and
+        $check.EvidenceToCheck -ceq 'A caller passes an empty string.' -and $check.IfFound -ceq 'Handle empty strings.' -and
+        $check.IfNotFound -ceq 'Keep the existing behavior.') 'The conditional correction lost its evidence check.'
+    Assert-True ($payload.NotFixed.Count -eq 4 -and ($payload.NotFixed.Key -join ',') -ceq 'B1,B2,B4,B5' -and
+        ($payload.NotFixed.Reason -join ',') -ceq 'low_priority,peer_disputed,not_cross_checked,peer_needs_evidence' -and
+        !$payload.Discarded.Count) 'The compact return changed the not-fixed reasons or invented a discard.'
+    $debug = & $debugReport -Ledger $ledger -Json | ConvertFrom-Json
+    Assert-True (($debug.Steps.Step -join ',') -ceq 'implement,review_a,review_b,cross_check_a,cross_check_b,triage' -and
+        $debug.Steps[-1].EstimatedUsd -eq 0.3 -and $debug.Steps[-1].CostBasis -ceq 'recorded' -and
+        $debug.Runs[0].EstimatedUsd -eq 0.6 -and $debug.Totals.PipelineUsd -eq 0.6) `
+        'The debug report lost triage order or cost.'
     Remove-Item -LiteralPath $run.Terminal
     $fallback = & $worker -Ledger $ledger -RunId $run.RunId
     Assert-True ($fallback -ceq $compact) 'Direct recovery did not produce the same compact return.'
@@ -122,7 +167,7 @@ try {
     $report = & $findings -Transcript $accepted.Event.Transcript -Workspace $workspace `
         -FeatureReviewDirectory $reviewDirectory | ConvertFrom-Json
     Assert-True ($report.Completed -and !$report.MissingReviewOutputs.Count -and $report.Fix.Count -eq 1 -and
-        $report.Fix[0].Priority -ceq 'P2') 'The event did not yield the cross-checked finding at its median priority.'
+        $report.Fix[0].Key -ceq 'merged') 'The event did not yield the triaged fix.'
 
     $jobs = @(foreach ($attempt in 1..2) {
         Start-Job -ArgumentList $ticketRound, $ledger, $accepted.Event.EventId -ScriptBlock {
@@ -140,6 +185,87 @@ try {
     $stale = & $ticketRound -Ledger $ledger -ReceiveEvent $delivered | ConvertFrom-Json
     Assert-True ($stale.Action -ceq 'none' -and $stale.RunId -ceq $next.RunId -and !$stale.Event) `
         'A late notification replaced the next run.'
+
+    $previousTranscript = $run.Transcript
+    $previousOpenIds = @($issues | ForEach-Object SourceIds | ForEach-Object { "$($first.RunId)/$_" })
+    $notFound = @{ key = 'B3'; result = 'not_found'; evidence = 'All callers reject empty strings before the call.' }
+    $discardNote = 'The requested empty-string caller was not found.'
+    foreach ($scenario in 'resolved', 'regressed', 'missing_triage') {
+        $run = Get-ReviewRunPaths $next.RunId $next.EvidenceRoot
+        $continuation = $launch.Clone()
+        $continuation.Mode = 'continue'
+        $continuation.ContinueFrom = $previousTranscript
+        $continuation.Corrections = 'Fixture corrections'
+        $lease = Start-ReviewRun $run $continuation
+        try {
+            Write-ReviewRunStart $run $continuation
+            $implementation = $outputs.implement.Clone()
+            if ($scenario -ceq 'resolved') { $implementation.evidence_results = @($notFound) }
+            Write-ReviewRunRecord $run 'node_complete' @{ step = 'continue'; output = $implementation }
+            foreach ($step in 'review_a', 'review_b', 'cross_check_a', 'cross_check_b') {
+                $output = if ($scenario -ceq 'missing_triage' -or ($scenario -ceq 'regressed' -and
+                    $step -cin @('review_a', 'cross_check_b'))) { $outputs[$step] }
+                elseif ($step -like 'review_*') { @{ findings = @() } }
+                else { @{ assessments = @() } }
+                Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $output }
+            }
+            if ($scenario -cne 'missing_triage') {
+                $nextIssues = @(if ($scenario -ceq 'resolved') {
+                    foreach ($issue in $issues) {
+                        $continuedIssue = New-FixtureIssue $issue.Key @($issue.SourceIds | ForEach-Object { "$($first.RunId)/$_" })
+                        $continuedIssue.Status = if ($issue.Key -ceq 'B1') { 'still_open' } else { 'resolved' }
+                        if ($issue.Key -ceq 'B3') { $continuedIssue.TriageNote = $discardNote }
+                        $continuedIssue
+                    }
+                } else {
+                    $regressed = New-FixtureIssue 'merged' (@($merged.SourceIds | ForEach-Object { "$($first.RunId)/$_" }) + $merged.SourceIds)
+                    $regressed.Status = 'regressed'
+                    $regressed
+                    $open = New-FixtureIssue 'B1' $previousOpenIds
+                    $open.Status = 'still_open'
+                    $open
+                })
+                Write-ReviewRunRecord $run 'node_complete' @{
+                    step = 'triage'; output = @{ issues = $nextIssues }; previous_open_source_ids = $previousOpenIds
+                }
+            }
+            Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
+        } finally {
+            $lease.Dispose()
+        }
+        $payload = & $worker -Ledger $ledger -RunId $run.RunId -OutcomeOnly | ConvertFrom-Json
+        Assert-True ($payload.State -ceq 'terminal' -and $payload.TerminalStatus -ceq 'findings_ready' -and
+            !$payload.MissingReviewOutputs.Count) "Continuation did not deliver findings in scenario $scenario."
+        switch ($scenario) {
+            'resolved' {
+                $discarded = $payload.Discarded[0]
+                Assert-True (!$payload.Problems.Count -and !$payload.Fix.Count -and !$payload.FixIfEvidenceFound.Count -and
+                    $payload.NotFixed.Count -eq 1 -and $payload.NotFixed[0].Key -ceq 'B1' -and
+                    $payload.NotFixed[0].Status -ceq 'still_open' -and
+                    $payload.Discarded.Count -eq 1 -and $discarded.Key -ceq 'B3' -and
+                    $discarded.SourceIds[0] -ceq "$($first.RunId)/b/B3" -and $discarded.Location -ceq 'fixture.ps1:3' -and
+                    ($discarded.Votes -join ',') -ceq 'P2,needs_evidence:P2' -and $discarded.Evidence -ceq $notFound.evidence -and
+                    $discarded.TriageNote -ceq $discardNote -and $payload.Implementer.EvidenceResults[0].Result -ceq 'not_found') `
+                    'Resolved issues stayed open, or the discarded issue lost the evidence or triage note.'
+                $previousOpenIds = @($payload.NotFixed[0].SourceIds)
+            }
+            'regressed' {
+                Assert-True (!$payload.Problems.Count -and $payload.Fix.Count -eq 1 -and $payload.Fix[0].Key -ceq 'merged' -and
+                    $payload.Fix[0].Status -ceq 'regressed' -and $payload.Fix[0].SourceIds.Count -eq 4 -and
+                    !$payload.FixIfEvidenceFound.Count -and !$payload.Discarded.Count) 'The regressed issue did not reopen under its original key.'
+            }
+            'missing_triage' {
+                Assert-True ($payload.Problems -match 'Missing triage output' -and $payload.Fix.Count -eq 2 -and
+                    ($payload.Fix.Key -join ',') -ceq "$($run.RunId)/a/A1,$($run.RunId)/a/A2" -and
+                    $payload.Fix[0].SourceIds[0] -ceq 'a/A1' -and !$payload.Fix[0].TriageNote -and
+                    $payload.FixIfEvidenceFound.Count -eq 1 -and $payload.FixIfEvidenceFound[0].Key -ceq "$($run.RunId)/b/B3" -and
+                    $payload.NotFixed.Count -eq 4 -and !$payload.Discarded.Count) 'Missing triage lost the unmerged outcomes.'
+            }
+        }
+        $previousTranscript = $run.Transcript
+        $next = & $ticketRound -Ledger $ledger -Advance $payload.EventId | ConvertFrom-Json
+        Assert-True ($next.Action -ceq 'launch') "The ticket did not advance after scenario $scenario."
+    }
 
     foreach ($outcome in 'implementer_blocked', 'failed') {
         $run = Get-ReviewRunPaths $next.RunId $next.EvidenceRoot
@@ -167,7 +293,8 @@ try {
             $payload.Transcript -ceq $run.Transcript -and $payload.EvidenceDirectory -ceq $run.Directory) `
             'The compact return lost the terminal status or evidence path.'
         if ($outcome -eq 'implementer_blocked') {
-            Assert-True ($payload.Implementer.Questions[0] -ceq 'Which option?' -and !$payload.Fix.Count -and !$payload.NotFixed.Count) `
+            Assert-True ($payload.Implementer.Questions[0] -ceq 'Which option?' -and !$payload.Fix.Count -and !$payload.FixIfEvidenceFound.Count -and
+                !$payload.NotFixed.Count -and !$payload.Discarded.Count) `
                 'The blocker question was not available or the empty report invented a finding.'
             $next = & $ticketRound -Ledger $ledger -Advance $accepted.Event.EventId | ConvertFrom-Json
             Assert-True ($next.Action -ceq 'launch' -and $next.RunId -cne $run.RunId -and
@@ -233,6 +360,7 @@ try {
         $key = if ($name.StartsWith('review')) { 'findings' } else { 'assessments' }
         Write-ReviewRunRecord $run 'node_complete' @{ step = $name; output = @{ $key = @() } }
     }
+    Write-ReviewRunRecord $run 'node_complete' @{ step = 'triage'; output = @{ issues = @() } }
     Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
 } finally {
     $lease.Dispose()

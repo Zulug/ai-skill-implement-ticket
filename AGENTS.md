@@ -3,7 +3,7 @@
 This repository contains the implement-ticket skill. It plans a ticket, uses feature-review to implement and review it, and hands over the uncommitted changes for human review.
 
 - [SKILL.md](SKILL.md) defines the workflow run by the coordinating agent.
-- [scripts/Get-RoundFindings.ps1](scripts/Get-RoundFindings.ps1) classifies one round's findings into `Fix` and `NotFixed` using the fix rule.
+- [scripts/Get-RoundFindings.ps1](scripts/Get-RoundFindings.ps1) routes one round's findings into `Fix`, `FixIfEvidenceFound`, `NotFixed`, and `Discarded`.
 - [scripts/Update-TicketRound.ps1](scripts/Update-TicketRound.ps1) reserves run IDs, records the active run's terminal event, and keeps finished runs in `History`.
 - [scripts/Get-TicketDebugReport.ps1](scripts/Get-TicketDebugReport.ps1) prints the debug report: runs, steps with effort and requests, the coordinating session's usage, and costs. It reads files only.
 
@@ -23,11 +23,11 @@ Keep scripts compatible with PowerShell 7.3 or later, the launcher's minimum. Th
 
 ## Report contract with feature-review
 
-`scripts/Get-RoundFindings.ps1` consumes JSON from feature-review's `scripts/Get-ReviewRunReport.ps1`. It reads `RunId`, `Completed`, `Transcript`, `Problems`, `MissingReviewOutputs`, `Implementer`, and `Findings`. The whole `Implementer` object is part of the contract and passes through unchanged. The round loop uses `Status` and `Questions`. The handover uses `Summary`, `Assumptions`, and `Questions`.
+`scripts/Get-RoundFindings.ps1` consumes JSON from feature-review's `scripts/Get-ReviewRunReport.ps1`. It reads `RunId`, `Completed`, `Transcript`, `Problems`, `MissingReviewOutputs`, `Implementer`, `Findings`, and `Resolved`. The whole `Implementer` object passes through unchanged. The round loop uses `Status` and `Questions`. The handover uses `Summary`, `Assumptions`, and `Questions`. `Implementer.EvidenceResults` contains `Key`, `Result` (`found` or `not_found`), and `Evidence`.
 
-For each finding in the current two-reviewer report, the consumer reads `Origin`, `AssessedBy`, `Id`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `ProposedPriority`, `Verdict`, `PeerPriority`, and `PeerRationale`. The consumer also accepts findings with a precomputed `Priority`. For that shape it reads `Key`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `Priority`, `Votes`, and `Assessments`.
+Each open finding carries `Key`, `SourceIds`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `Priority`, `Votes`, `Assessments`, `Status`, `TriageNote`, `SuspectedFalsePositive`, and `Outcome`. Missing triage is reported in `Problems` and returns unmerged findings in the same shape. Conditional findings carry `EvidenceChecks` with `SourceId`, `Reviewer`, `EvidenceToCheck`, `IfFound`, `IfNotFound`, and `Priority`.
 
-The fix rule is defined under "Priority of a finding" in feature-review's `docs/multi-reviewer-design.md`, and implemented in `scripts/Get-RoundFindings.ps1` and `SKILL.md`: a finding is fixed when the median of its votes is P0–P2.
+Feature Review owns the fix rule under "Priority of a finding" in its `docs/multi-reviewer-design.md`. The consumer uses `Outcome` to route `fix` to `Fix`, `fix_if_evidence_found` to `FixIfEvidenceFound`, and `not_fixed` to `NotFixed`. `SuspectedFalsePositive` is informational. A resolved issue goes into `Discarded` when its `Key` matches a `not_found` result. The entry carries the resolved issue's key, source IDs, location, votes and triage note, and the implementer's evidence.
 
 Changes to the report contract or fix rule need a matching change in feature-review. Agents in a pipeline run edit only this workspace. If your change affects the report contract or fix rule, name the matching feature-review change in your summary or questions. The user makes it in a separate run in the feature-review repository.
 
