@@ -126,25 +126,68 @@ foreach ($id in $ids) {
     $nodes = Get-StepNodes $transcript
     $history = @($round.History | Where-Object { $_.RunId -ceq $id }) | Select-Object -First 1
     $terminal = Join-Path $round.EvidenceRoot "$id/terminal.json"
+    $terminalEvent = if ([IO.File]::Exists($terminal)) { Get-Content -LiteralPath $terminal -Raw | ConvertFrom-Json }
+        elseif ($id -ceq $round.RunId -and $round.Event) { [pscustomobject]$round.Event }
     $outcome = if ($history) { $history.EventType }
-        elseif ([IO.File]::Exists($terminal)) { (Get-Content -LiteralPath $terminal -Raw | ConvertFrom-Json).Type }
+        elseif ($terminalEvent) { $terminalEvent.Type }
         elseif ($report.Completed) { 'completed' } else { 'incomplete' }
+    $stopReason = if ($history.Reason) { $history.Reason } else { $terminalEvent.Reason }
+    $nextPhase = if ($history.NextPhase) { $history.NextPhase } else { $terminalEvent.NextPhase }
+    # A resumed run's report covers the whole round. Count only the steps this run completed, and
+    # time paused and resumed runs by their own segment.
+    $records = @(Read-Lines $transcript)
+    $resumedFrom = if ($start.resume_from) {
+        $sourceStart = try { Get-Content -LiteralPath $start.resume_from -TotalCount 1 | ConvertFrom-Json } catch { $null }
+        if ($sourceStart.workflow_id) { "$($sourceStart.workflow_id)" } else { $start.resume_from }
+    }
+    $ownSteps = @($records | Where-Object type -ceq 'node_complete' | ForEach-Object step)
+    $runSteps = @(if ($resumedFrom) { $report.Steps | Where-Object { $_.Step -cin $ownSteps } } else { $report.Steps })
+    $wallSeconds = $report.WallSeconds
+    $tokens = $report.Tokens
+    $recordedUsd = $report.RecordedUsd
+    $estimatedUsd = $report.EstimatedUsd
+    $unpricedSteps = @($report.UnpricedSteps)
+    if ($resumedFrom -or $outcome -ceq 'paused') {
+        $end = $records | Where-Object { $_.type -cin @('workflow_paused', 'workflow_complete') } | Select-Object -Last 1
+        $wallSeconds = if ($end) { [math]::Round((([datetimeoffset]$end.ts) - ([datetimeoffset]$start.ts)).TotalSeconds, 3) }
+    }
+    if ($resumedFrom) {
+        $tokens = [ordered]@{}
+        foreach ($field in 'UncachedInput', 'CachedInput', 'InputCacheWrites', 'Output') {
+            $values = @($runSteps | ForEach-Object { $_.Tokens.$field } | Where-Object { $null -ne $_ })
+            $tokens[$field] = if ($values.Count) { [long]($values | Measure-Object -Sum).Sum }
+        }
+        $tokens = [pscustomobject]$tokens
+        $recorded = @($runSteps | Where-Object { $null -ne $_.RecordedUsd })
+        $recordedUsd = if ($recorded.Count) { [decimal]($recorded | Measure-Object RecordedUsd -Sum).Sum }
+        $estimated = @($runSteps | Where-Object { $null -ne $_.EstimatedUsd })
+        $estimatedUsd = if ($estimated.Count) { [decimal]($estimated | Measure-Object EstimatedUsd -Sum).Sum }
+        $unpricedSteps = @($runSteps | Where-Object { $null -eq $_.EstimatedUsd } | ForEach-Object Step)
+    }
     $runs.Add([pscustomobject]@{
         RunId = $id
         Mode = $start.mode
         StartedAt = $start.ts
-        WallSeconds = $report.WallSeconds
+        WallSeconds = $wallSeconds
         Outcome = $outcome
+        StopReason = $stopReason
+        NextPhase = $nextPhase
+        ResumedFrom = $resumedFrom
+        AbsentReviewers = @($report.Reviewers | Where-Object Status -ceq 'absent' | ForEach-Object {
+            $reset = $_.Reason.ResetsAt
+            if ($reset -is [datetime]) { $reset = $reset.ToUniversalTime().ToString('o') }
+            [pscustomobject]@{ Letter = $_.Letter; Step = $_.Step; Class = $_.Reason.Class; ResetsAt = $reset }
+        })
         Implementer = $report.Implementer.Status
         Findings = @($report.Findings).Count
-        Tokens = $report.Tokens
-        RecordedUsd = $report.RecordedUsd
-        EstimatedUsd = $report.EstimatedUsd
-        UnpricedSteps = @($report.UnpricedSteps)
+        Tokens = $tokens
+        RecordedUsd = $recordedUsd
+        EstimatedUsd = $estimatedUsd
+        UnpricedSteps = $unpricedSteps
         Problems = @($report.Problems)
         Transcript = $transcript
     })
-    foreach ($step in $report.Steps) {
+    foreach ($step in $runSteps) {
         $node = $nodes[$step.Step]
         $steps.Add([pscustomobject]@{
             RunId = $id; Run = $null; Step = $step.Step; Provider = $step.Provider; Model = $step.Model
@@ -356,10 +399,22 @@ function Time($Seconds) { if ($null -eq $Seconds) { '-' } else { [timespan]::Fro
 $out = [Collections.Generic.List[string]]::new()
 $out.Add('## Feature Review runs')
 $out.Add('')
-$out.Add('| Run | Mode | Started (UTC) | Wall | Outcome | Findings | Requests | Uncached in | Cached in | Cache writes | Output | Cost |')
-$out.Add('|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|')
+$out.Add('| Run | Mode | Started (UTC) | Wall | Outcome | Absent reviewers | Findings | Requests | Uncached in | Cached in | Cache writes | Output | Cost |')
+$out.Add('|---:|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|')
 foreach ($run in $runs) {
-    $out.Add("| $($run.Run) | $($run.Mode) | $(if ($run.StartedAt) { ([datetimeoffset]$run.StartedAt).UtcDateTime.ToString('yyyy-MM-dd HH:mm') }) | $(Time $run.WallSeconds) | $($run.Outcome) | $($run.Findings) | $(F $run.Requests) | $(F $run.Tokens.UncachedInput) | $(F $run.Tokens.CachedInput) | $(F $run.Tokens.InputCacheWrites) | $(F $run.Tokens.Output) | $(Usd $run.EstimatedUsd) |")
+    $mode = $run.Mode
+    if ($run.ResumedFrom) {
+        $source = [array]::IndexOf($order, $run.ResumedFrom) + 1
+        $mode = "$mode, resumes $(if ($source) { "run $source" } else { $run.ResumedFrom.Substring(0, [math]::Min(8, $run.ResumedFrom.Length)) })"
+    }
+    $outcome = $run.Outcome
+    if ($run.StopReason) {
+        $outcome = "$outcome ($($run.StopReason.Class) at $($run.StopReason.Step)$(if ($run.NextPhase) { ", next $($run.NextPhase)" }))"
+    }
+    $absent = if ($run.AbsentReviewers.Count) {
+        ($run.AbsentReviewers | ForEach-Object { "$($_.Letter) ($($_.Step), $($_.Class)$(if ($_.ResetsAt) { ", resets $($_.ResetsAt)" }))" }) -join '; '
+    } else { '-' }
+    $out.Add("| $($run.Run) | $mode | $(if ($run.StartedAt) { ([datetimeoffset]$run.StartedAt).UtcDateTime.ToString('yyyy-MM-dd HH:mm') }) | $(Time $run.WallSeconds) | $outcome | $absent | $($run.Findings) | $(F $run.Requests) | $(F $run.Tokens.UncachedInput) | $(F $run.Tokens.CachedInput) | $(F $run.Tokens.InputCacheWrites) | $(F $run.Tokens.Output) | $(Usd $run.EstimatedUsd) |")
 }
 $out.Add('')
 $out.Add('| Run · Step | Model | Effort | Requests | Time | Uncached in | Cached in | Cache writes | Output | Cost |')

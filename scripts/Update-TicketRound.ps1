@@ -113,7 +113,7 @@ try {
             $transcript = Join-Path $runDirectory 'transcript.jsonl'
             $terminalFile = Join-Path $runDirectory 'terminal.json'
             if ($event.EventId -cne "$($round.RunId)/terminal" -or
-                $event.Type -cnotin @('findings_ready', 'implementer_blocked', 'failed') -or
+                $event.Type -cnotin @('findings_ready', 'implementer_blocked', 'failed', 'paused') -or
                 ![string]::Equals($event.Transcript, $transcript, $comparison)) {
                 throw "The review event does not match the active round. Expected terminal event: $terminalFile"
             }
@@ -151,18 +151,22 @@ try {
                 LauncherLog = Join-Path $coordinationDirectory 'launcher.log'
                 LauncherExit = Join-Path $coordinationDirectory 'launcher-exit.json'
             })
-        } elseif ($round.Event.Type -eq 'failed') {
-            throw "A failed round requires user attention. Transcript: $($round.Event.Transcript)"
         } else {
-            # Finished runs stay listed for the debug report.
-            $round.History += @(@{
+            # Finished runs stay listed for the debug report. The coordinator advances a failed run
+            # only after the user says retry or start fresh, and a paused run only on resume.
+            $finished = @{
                 RunId = $round.RunId
                 ReservedAt = $round.ReservedAt
                 LaunchClaimedAt = $round.LaunchClaimedAt
                 TerminalReceivedAt = $round.TerminalReceivedAt
                 EventType = $round.Event.Type
                 Transcript = $round.Event.Transcript
-            })
+            }
+            if ($round.Event.Type -cin @('paused', 'failed')) {
+                if ($round.Event.Reason) { $finished.Reason = $round.Event.Reason }
+                if ($round.Event.NextPhase) { $finished.NextPhase = $round.Event.NextPhase }
+            }
+            $round.History += @($finished)
         }
         $round.RunId = [guid]::NewGuid().ToString('D')
         $round.ReservedAt = [DateTimeOffset]::UtcNow.ToString('o')

@@ -150,6 +150,10 @@ try {
     Assert-True ($payload.NotFixed.Count -eq 4 -and ($payload.NotFixed.Key -join ',') -ceq 'B1,B2,B4,B5' -and
         ($payload.NotFixed.Reason -join ',') -ceq 'low_priority,peer_disputed,not_cross_checked,peer_needs_evidence' -and
         !$payload.Discarded.Count) 'The compact return changed the not-fixed reasons or invented a discard.'
+    # The pause fixtures replay the same round and compare its findings.
+    $baselineSteps = @(foreach ($step in @($outputs.Keys) + 'triage') {
+        @{ step = $step; output = $(if ($step -eq 'triage') { @{ issues = $issues } } else { $outputs[$step] }) }
+    })
     $debug = & $debugReport -Ledger $ledger -Json | ConvertFrom-Json
     Assert-True (($debug.Steps.Step -join ',') -ceq 'implement,review_a,review_b,cross_check_a,cross_check_b,triage' -and
         $debug.Steps[-1].EstimatedUsd -eq 0.3 -and $debug.Steps[-1].CostBasis -ceq 'recorded' -and
@@ -301,33 +305,100 @@ try {
                 $next.History[-1].RunId -ceq $run.RunId -and $next.History[-1].EventType -ceq 'implementer_blocked') `
                 'The answered blocker did not reserve a retry or lost the blocked run.'
         } else {
-            $rejected = $false
-            try { $null = & $ticketRound -Ledger $ledger -Advance $accepted.Event.EventId } catch { $rejected = $true }
             $reconnect = & $ticketRound -Ledger $ledger | ConvertFrom-Json
-            Assert-True ($rejected -and $reconnect.RunId -ceq $run.RunId -and
-                $reconnect.Event.Message -ceq 'Fixture provider failure.') 'The failure was lost or reserved another run.'
-            Assert-True ($payload.Message -ceq 'Fixture provider failure.' -and $payload.Problems -contains $payload.Message) `
-                'The compact failure lost its actionable message.'
+            Assert-True ($reconnect.RunId -ceq $run.RunId -and $reconnect.Event.Message -ceq 'Fixture provider failure.') `
+                'The failure was lost or reserved another run.'
+            Assert-True ($payload.Message -ceq 'Fixture provider failure.' -and
+                @($payload.Problems | Where-Object { $_.EndsWith($payload.Message) }).Count -and
+                $payload.Reason.Class -ceq $reconnect.Event.Reason.Class -and $payload.Reason.Step -ceq 'launcher' -and
+                $payload.Recoverable -cin @('fresh', 'retry') -and $payload.NextAction) `
+                'The compact failure lost its actionable message or its recovery fields.'
             Remove-Item -LiteralPath $run.Transcript
             $lost = & $worker -Ledger $ledger -RunId $run.RunId | ConvertFrom-Json
             Assert-True ($lost.State -ceq 'missing_evidence' -and $lost.TerminalStatus -ceq 'failed' -and
                 $lost.Problems[0].Contains($run.Transcript) -and $lost.TerminalFile -ceq $run.Terminal) `
                 'Recovery did not pinpoint missing terminal evidence.'
+            # The user said retry: the failed run reserves the next run once and stays in the history.
+            $retried = & $ticketRound -Ledger $ledger -Advance $accepted.Event.EventId | ConvertFrom-Json
+            $repeated = & $ticketRound -Ledger $ledger -Advance $accepted.Event.EventId | ConvertFrom-Json
+            Assert-True ($retried.Action -ceq 'launch' -and $retried.RunId -cne $run.RunId -and
+                $repeated.Action -ceq 'none' -and $repeated.RunId -ceq $retried.RunId -and !$repeated.LaunchClaimedAt -and
+                $retried.History[-1].RunId -ceq $run.RunId -and $retried.History[-1].EventType -ceq 'failed' -and
+                $retried.History[-1].Reason.Class -ceq $payload.Reason.Class) `
+                'A failed run did not reserve one retry or lost its reason.'
         }
     }
 
     $fakeReview = Join-Path $fixture 'feature-review'
     $fakeScripts = Join-Path $fakeReview 'scripts'
     [void][IO.Directory]::CreateDirectory($fakeScripts)
-    foreach ($name in 'ReviewRun.ps1', 'Watch-ReviewRun.ps1', 'Get-ReviewRunStatus.ps1', 'Get-ReviewRunReport.ps1', 'ReviewSession.ps1') {
+    foreach ($name in 'ReviewRun.ps1', 'Watch-ReviewRun.ps1', 'Get-ReviewRunStatus.ps1', 'Get-ReviewRunReport.ps1', 'ReviewSession.ps1',
+        'Suspend-ReviewRun.ps1') {
         Copy-Item -LiteralPath (Join-Path $reviewScripts $name) -Destination $fakeScripts
     }
     @'
 param([string]$Workspace, [string]$Feature, [guid]$RunId, [string]$EvidenceRoot,
-    [string]$ContinueFrom, [string]$Corrections, [string]$Base)
+    [string]$ContinueFrom, [string]$Corrections, [string]$Base, [string]$ResumeFrom)
 . (Join-Path $PSScriptRoot 'scripts/ReviewRun.ps1')
 [IO.File]::AppendAllText((Join-Path $EvidenceRoot "$RunId.attempts"), "launcher called`n")
 'Raw launcher output'
+if ($ResumeFrom -or $Feature -cin @('pausable run', 'implementer limit')) {
+    # Pause fixtures replay the saved round steps. Resume writes the steps the paused run did not finish.
+    $fixtureSteps = [IO.File]::ReadAllText((Join-Path $EvidenceRoot 'pause-fixture-steps.json')) | ConvertFrom-Json
+    $binding = @{ binding = @{ provider = 'codex'; model = @{ requested = 'fixture-model' }; effort = 'medium' } }
+    $run = Get-ReviewRunPaths $RunId $EvidenceRoot
+    $done = @()
+    if ($ResumeFrom) {
+        $source = Get-Content -LiteralPath $ResumeFrom | ConvertFrom-Json
+        $launch = @{ Workspace = $Workspace; Mode = $source[0].mode; Feature = $source[0].feature; ResumeFrom = $ResumeFrom }
+        $done = @($source | Where-Object type -eq 'node_complete' | ForEach-Object step)
+    } else {
+        $launch = @{ Workspace = $Workspace; Mode = 'implement'; Feature = $Feature }
+    }
+    $lease = Start-ReviewRun $run $launch
+    try {
+        Write-ReviewRunStart $run $launch
+        if (Test-Path -LiteralPath (Join-Path $EvidenceRoot "$RunId.workspace-changed")) {
+            Write-ReviewRunRecord $run 'workspace_changed' @{
+                message = "Workspace changed since run $($source[0].workflow_id) paused. Workspace=$Workspace"
+            } -Durable
+        }
+        if ($Feature -ceq 'implementer limit') {
+            $limit = @{
+                step = 'implement'; reason = 'usage_limit'; provider = 'codex'; model = 'fixture-model'
+                resets_at = '2026-12-05T18:00:00.0000000Z'; message = 'Usage limit reached.'
+            }
+            Write-ReviewRunRecord $run 'node_start' @{ step = 'implement'; execution = $binding }
+            Write-ReviewRunRecord $run 'node_failed' $limit
+            Write-ReviewRunPause $run $Workspace 'implement' $limit
+            return
+        }
+        foreach ($entry in $fixtureSteps) {
+            if ($entry.step -cin $done) { continue }
+            if (!$ResumeFrom -and $entry.step -like 'cross_check_*') {
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while (![IO.File]::Exists($run.PauseRequest) -and $clock.Elapsed.TotalSeconds -lt 20) {
+                    Start-Sleep -Milliseconds 50
+                }
+                if (![IO.File]::Exists($run.PauseRequest)) { throw 'The test did not pause the run.' }
+                # Hold the run until the test has sent every pause request.
+                $release = Join-Path $EvidenceRoot "$RunId.release-pause"
+                while (![IO.File]::Exists($release) -and $clock.Elapsed.TotalSeconds -lt 40) {
+                    Start-Sleep -Milliseconds 50
+                }
+                if (![IO.File]::Exists($release)) { throw 'The test did not release the paused run.' }
+                Write-ReviewRunPause $run $Workspace 'cross_checks' @{ reason = 'user_pause'; step = 'cross_checks' }
+                return
+            }
+            Write-ReviewRunRecord $run 'node_start' @{ step = $entry.step; execution = $binding }
+            Write-ReviewRunRecord $run 'node_complete' @{ step = $entry.step; output = $entry.output; execution = $binding }
+        }
+        Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
+    } finally {
+        $lease.Dispose()
+    }
+    return
+}
 if ($Feature -ceq 'startup failure') {
     $waiting = Join-Path $EvidenceRoot "$RunId.waiting"
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -415,6 +486,26 @@ try {
         $payload.MissingReviewOutputs -contains 'cross_check_b' -and $payload.Message.Contains('cross_check_b') -and
         (& $worker -Ledger $ledger -RunId $missing.RunId -OutcomeOnly) -ceq $failedLine) `
         'An incomplete review did not identify the missing cross-check.'
+
+    # Retry after a failure. The ticket ledger saves launch arguments by run ID. The session ends after
+    # -Advance, so a new session finds the failed run in History and launches the reservation with
+    # that run's saved arguments.
+    $savedArguments = @{ $missing.RunId = @{ Feature = 'missing review' } }
+    $null = & $ticketRound -Ledger $ledger -Advance $payload.EventId
+    $state = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    $failedRun = $state.History[-1]
+    Assert-True (!$state.Event -and !$state.LaunchClaimedAt -and $failedRun.EventType -ceq 'failed' -and
+        $failedRun.RunId -ceq $missing.RunId -and !$savedArguments.ContainsKey($state.RunId)) `
+        'The retry reservation is not an unclaimed run after the failed run.'
+    $retryArguments = $savedArguments[$failedRun.RunId]
+    $retryLine = & $worker -Ledger $ledger -RunId $state.RunId -Launch @retryArguments
+    $again = & $worker -Ledger $ledger -RunId $state.RunId -Launch @retryArguments
+    $retryResult = $retryLine | ConvertFrom-Json
+    $retryRecord = Get-Content -LiteralPath $retryResult.LaunchRecord -Raw | ConvertFrom-Json
+    Assert-True ($retryResult.State -ceq 'terminal' -and $retryResult.TerminalStatus -ceq 'failed' -and
+        $retryRecord.Feature -ceq 'missing review' -and !$again -and
+        @(Get-Content -LiteralPath (Join-Path $evidence "$($state.RunId).attempts")).Count -eq 1) `
+        'The retry reservation did not launch once with the failed run''s arguments.'
 
     $ledger = Join-Path $fixture 'process-wait-state.json'
     $first = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
@@ -674,6 +765,282 @@ param([guid]$RunId, [string]$EvidenceRoot, [int]$TimeoutSeconds)
     $stepOrder = $debug.Steps.Step -join ','
     Assert-True ($stepOrder -ceq 'implement,review_a,review_b,review_c,cross_check_a,cross_check_b,cross_check_c,triage') `
         "Unexpected debug step order '$stepOrder'."
+
+    # Pause during the reviews, then resume. The resumed round yields the findings of the round without a pause.
+    [IO.File]::WriteAllText((Join-Path $evidence 'pause-fixture-steps.json'), (ConvertTo-Json -InputObject $baselineSteps -Depth 20))
+    $baseline = $compact | ConvertFrom-Json
+    $ledger = Join-Path $fixture 'pause-state.json'
+    $first = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
+    $notLaunched = & $worker -Ledger $ledger -RunId $first.RunId -Pause | ConvertFrom-Json
+    Assert-True ($notLaunched.Result -ceq 'not_launched') 'A pause before launch did not report that nothing runs.'
+    $pauseJob = Start-Job -ArgumentList $worker, $ledger, $first.RunId -ScriptBlock {
+        param($workerPath, $ledgerPath, $runId)
+        & $workerPath -Ledger $ledgerPath -RunId $runId -Launch -Feature 'pausable run'
+    }
+    $jobs += $pauseJob
+    $run = Get-ReviewRunPaths $first.RunId $evidence
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (![IO.File]::Exists($run.Launch) -and $clock.Elapsed.TotalSeconds -lt 10) { Start-Sleep -Milliseconds 50 }
+    $requested = & $worker -Ledger $ledger -RunId $first.RunId -Pause | ConvertFrom-Json
+    $again = & $worker -Ledger $ledger -RunId $first.RunId -Pause | ConvertFrom-Json
+    [IO.File]::WriteAllText((Join-Path $evidence "$($first.RunId).release-pause"), '')
+    $pausedLine = @(Receive-Job -Job $pauseJob -Wait)
+    $paused = $pausedLine[0] | ConvertFrom-Json
+    $afterEnd = & $worker -Ledger $ledger -RunId $first.RunId -Pause | ConvertFrom-Json
+    Assert-True ($requested.Result -ceq 'requested' -and $again.Result -ceq 'already_requested' -and
+        $afterEnd.Result -ceq 'ended' -and $pausedLine.Count -eq 1) 'A repeated or late pause changed the run.'
+    Assert-True ($paused.State -ceq 'terminal' -and $paused.TerminalStatus -ceq 'paused' -and
+        $paused.Reason.Class -ceq 'user_pause' -and $paused.Recoverable -ceq 'resume' -and
+        $paused.NextPhase -ceq 'cross_checks' -and $paused.NextAction.Contains('-ResumeFrom') -and
+        ($paused.SavedSteps -join ',') -ceq 'implement,review_a,review_b' -and
+        ($paused.Reviewers.Status -join ',') -ceq 'active,active' -and !$paused.Fix.Count) `
+        'The paused round lost its reason, next phase, saved steps, or reviewers.'
+
+    # A pause sent right after the claim waits until the launcher creates the run directory.
+    $lateLedger = Join-Path $fixture 'late-pause-state.json'
+    $late = & $ticketRound -Ledger $lateLedger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
+    $null = & $ticketRound -Ledger $lateLedger -ClaimLaunch $late.RunId
+    $latePause = Start-Job -ArgumentList $worker, $lateLedger, $late.RunId -ScriptBlock {
+        param($workerPath, $ledgerPath, $runId)
+        & $workerPath -Ledger $ledgerPath -RunId $runId -Pause
+    }
+    $jobs += $latePause
+    Start-Sleep -Seconds 2
+    $lateRun = Get-ReviewRunPaths $late.RunId $evidence
+    $lease = Start-ReviewRun $lateRun $launch
+    try {
+        $lateResult = @(Receive-Job -Job $latePause -Wait) | ConvertFrom-Json
+        Assert-True ($lateResult.Result -ceq 'requested' -and [IO.File]::Exists($lateRun.PauseRequest)) `
+            'A pause sent before the run directory existed was dropped.'
+    } finally {
+        $lease.Dispose()
+    }
+    $neverLedger = Join-Path $fixture 'never-started-state.json'
+    $never = & $ticketRound -Ledger $neverLedger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
+    $null = & $ticketRound -Ledger $neverLedger -ClaimLaunch $never.RunId
+    $neverResult = & $worker -Ledger $neverLedger -RunId $never.RunId -Pause -PauseWaitSeconds 1 | ConvertFrom-Json
+    Assert-True ($neverResult.Result -ceq 'not_started') 'A claim whose launcher never started did not report not_started.'
+
+    # A new coordinator session rebuilds the resume from the round ledger alone.
+    $state = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    Assert-True ($state.Event.Type -ceq 'paused' -and $state.RunId -ceq $first.RunId) 'The ledger lost the paused event.'
+    $resumed = & $ticketRound -Ledger $ledger -Advance $state.Event.EventId | ConvertFrom-Json
+    $stale = & $ticketRound -Ledger $ledger -Advance $state.Event.EventId | ConvertFrom-Json
+    $source = $resumed.History[-1]
+    Assert-True ($resumed.Action -ceq 'launch' -and $stale.Action -ceq 'none' -and $stale.RunId -ceq $resumed.RunId -and
+        $source.RunId -ceq $first.RunId -and $source.EventType -ceq 'paused' -and $source.Reason.Class -ceq 'user_pause' -and
+        $source.NextPhase -ceq 'cross_checks' -and $source.Transcript -ceq $run.Transcript) `
+        'The paused run did not reserve one resume or lost its reason in the history.'
+    $rejected = $false
+    try {
+        $null = & $worker -Ledger $ledger -RunId $resumed.RunId -Launch -ResumeFrom $source.Transcript -ContinueFrom $source.Transcript `
+            -Corrections 'Not allowed'
+    } catch { $rejected = $true }
+    Assert-True $rejected 'A resume accepted continue arguments.'
+    $rejected = $false
+    try {
+        $null = & $worker -Ledger $ledger -RunId $resumed.RunId -Launch -ResumeFrom (Join-Path $fixture 'missing.jsonl')
+    } catch { $rejected = $_.Exception.Message -like 'Cannot resume from*' }
+    try {
+        $null = & $worker -Ledger $ledger -RunId $resumed.RunId -Launch -ResumeFrom $baseline.Transcript
+        $rejected = $false
+    } catch { $rejected = $rejected -and $_.Exception.Message -like 'Cannot resume from*' }
+    $unclaimed = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    Assert-True ($rejected -and $unclaimed.RunId -ceq $resumed.RunId -and !$unclaimed.LaunchClaimedAt -and !$unclaimed.LaunchFailure) `
+        'A missing or completed transcript claimed the reservation.'
+    $finished = & $worker -Ledger $ledger -RunId $resumed.RunId -Launch -ResumeFrom $source.Transcript | ConvertFrom-Json
+    $record = Get-Content -LiteralPath $finished.LaunchRecord -Raw | ConvertFrom-Json
+    Assert-True ($finished.TerminalStatus -ceq 'findings_ready' -and $record.ResumeFrom -ceq $source.Transcript -and
+        !$finished.Problems.Count -and $finished.RunId -ceq $resumed.RunId -and $finished.RoundId -ceq $first.RunId -and
+        ($finished.SavedSteps -join ',') -ceq 'implement,review_a,review_b,cross_check_a,cross_check_b,triage') `
+        'The resumed round did not finish from where it stopped.'
+    foreach ($list in 'Fix', 'FixIfEvidenceFound', 'NotFixed', 'Discarded') {
+        Assert-True ((ConvertTo-Json -InputObject @($finished.$list) -Depth 20 -Compress) -ceq
+            (ConvertTo-Json -InputObject @($baseline.$list) -Depth 20 -Compress)) "The resumed round changed $list."
+    }
+    $debug = & $debugReport -Ledger $ledger -Json | ConvertFrom-Json
+    Assert-True ($debug.Runs.Count -eq 2 -and $debug.Runs[0].Outcome -ceq 'paused' -and
+        $debug.Runs[0].StopReason.Class -ceq 'user_pause' -and $debug.Runs[0].NextPhase -ceq 'cross_checks' -and
+        $debug.Runs[1].ResumedFrom -ceq $first.RunId -and
+        ($debug.Steps.Step -join ',') -ceq 'implement,review_a,review_b,cross_check_a,cross_check_b,triage' -and
+        ($debug.Steps.Run -join ',') -ceq '1,1,1,2,2,2') 'The debug report lost the paused or resumed run.'
+    $markdown = & $debugReport -Ledger $ledger
+    Assert-True ($markdown.Contains('resumes run 1') -and $markdown.Contains('paused (user_pause at cross_checks, next cross_checks)')) `
+        'The debug tables did not show the pause and the resume.'
+
+    # The next round cites the resumed round's source IDs with its round ID, the first run of the round.
+    $next = & $ticketRound -Ledger $ledger -Advance $finished.EventId | ConvertFrom-Json
+    $run = Get-ReviewRunPaths $next.RunId $evidence
+    $continuation = $launch.Clone()
+    $continuation.Mode = 'continue'
+    $continuation.ContinueFrom = $finished.Transcript
+    $continuation.Corrections = 'Fixture corrections'
+    $carried = New-FixtureIssue 'merged' @($finished.Fix[0].SourceIds | ForEach-Object { "$($finished.RoundId)/$_" })
+    $openIds = @($carried.SourceIds)
+    $carried.Status = 'still_open'
+    $lease = Start-ReviewRun $run $continuation
+    try {
+        Write-ReviewRunStart $run $continuation
+        Write-ReviewRunRecord $run 'node_complete' @{ step = 'continue'; output = $outputs.implement }
+        foreach ($step in 'review_a', 'review_b') { Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = @{ findings = @() } } }
+        foreach ($step in 'cross_check_a', 'cross_check_b') {
+            Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = @{ assessments = @() } }
+        }
+        Write-ReviewRunRecord $run 'node_complete' @{
+            step = 'triage'; output = @{ issues = @($carried) }; previous_open_source_ids = $openIds
+        }
+        Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
+    } finally {
+        $lease.Dispose()
+    }
+    $continued = & $worker -Ledger $ledger -RunId $run.RunId -OutcomeOnly | ConvertFrom-Json
+    Assert-True ($continued.TerminalStatus -ceq 'findings_ready' -and !$continued.Problems.Count -and
+        $continued.RoundId -ceq $run.RunId -and $continued.Fix.Count -eq 1 -and $continued.Fix[0].Key -ceq 'merged' -and
+        $continued.Fix[0].Status -ceq 'still_open') 'A carried issue from a resumed round did not resolve by its round ID.'
+
+    # A usage limit pauses the implementer while the coordinator is gone. The resume session follows
+    # SKILL.md: it recovers the unhandled paused event, resumes without waiting, and after another lost
+    # session launches the stranded reservation without a second -Advance.
+    $ledger = Join-Path $fixture 'limit-state.json'
+    $first = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
+    $null = & $worker -Ledger $ledger -RunId $first.RunId -Launch -Feature 'implementer limit'
+    $state = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    $limited = & $worker -Ledger $ledger -RunId $state.RunId -OutcomeOnly | ConvertFrom-Json
+    Assert-True ($limited.TerminalStatus -ceq 'paused' -and $limited.Reason.Class -ceq 'usage_limit' -and
+        $limited.Reason.Step -ceq 'implement' -and $limited.Reason.Provider -ceq 'codex' -and
+        $limited.Reason.Model -ceq 'fixture-model' -and $limited.Reason.ResetsAt -and $limited.Recoverable -ceq 'resume' -and
+        $limited.NextPhase -ceq 'implement' -and $limited.NextAction.Contains('after') -and !$limited.SavedSteps.Count) `
+        'The implementer usage limit lost its reason, reset time, or next phase.'
+    $state = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    Assert-True ($state.Event.Type -ceq 'paused' -and $state.Event.EventId -ceq $limited.EventId) `
+        'The recovered paused event is not the active event.'
+    $pausedEventId = $state.Event.EventId
+    $reserved = & $ticketRound -Ledger $ledger -Advance $pausedEventId | ConvertFrom-Json
+    # The session ended between the reservation and the launch. The next resume session finds an
+    # unclaimed reservation after the paused run. Another -Advance reserves nothing.
+    $resumed = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    $again = & $ticketRound -Ledger $ledger -Advance $pausedEventId | ConvertFrom-Json
+    Assert-True ($reserved.Action -ceq 'launch' -and !$resumed.Event -and !$resumed.LaunchClaimedAt -and
+        $resumed.RunId -ceq $reserved.RunId -and $resumed.History[-1].EventType -ceq 'paused' -and
+        $again.Action -ceq 'none' -and $again.RunId -ceq $reserved.RunId) `
+        'The ledger did not keep one unclaimed reservation after the paused run.'
+    [IO.File]::WriteAllText((Join-Path $evidence "$($resumed.RunId).workspace-changed"), '')
+    $finished = & $worker -Ledger $ledger -RunId $resumed.RunId -Launch -ResumeFrom $resumed.History[-1].Transcript | ConvertFrom-Json
+    Assert-True ($finished.TerminalStatus -ceq 'findings_ready' -and
+        @($finished.Problems | Where-Object { $_.StartsWith("Workspace changed since run $($first.RunId) paused.") }).Count -eq 1 -and
+        $finished.Fix.Count -eq $baseline.Fix.Count) 'The resume lost the workspace change or the findings.'
+
+    # Three reviewers with one absent: the round goes on and keeps the absent votes.
+    $limit = @{
+        step = 'review_c'; reason = 'usage_limit'; provider = 'claude'; model = 'fixture-model'
+        resets_at = '2026-12-05T18:00:00.0000000Z'; message = 'Usage limit reached.'
+    }
+    $ledger = Join-Path $fixture 'absent-state.json'
+    $reserved = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $reviewDirectory | ConvertFrom-Json
+    $run = Get-ReviewRunPaths $reserved.RunId $reserved.EvidenceRoot
+    $lease = Start-ReviewRun $run $launch
+    try {
+        Write-ReviewRunStart $run $launch '' @('a', 'b', 'c')
+        foreach ($entry in $baselineSteps) {
+            if ($entry.step -eq 'cross_check_a') {
+                Write-ReviewRunRecord $run 'node_start' @{ step = 'review_c'; execution = $binding }
+                Write-ReviewRunRecord $run 'reviewer_absent' ($limit + @{ letter = 'c' }) -Durable
+                Write-ReviewRunRecord $run 'node_failed' $limit
+            }
+            Write-ReviewRunRecord $run 'node_start' @{ step = $entry.step; execution = $binding }
+            Write-ReviewRunRecord $run 'node_complete' @{ step = $entry.step; output = $entry.output; execution = $binding }
+        }
+        Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
+    } finally {
+        $lease.Dispose()
+    }
+    $payload = & $worker -Ledger $ledger -RunId $run.RunId -OutcomeOnly | ConvertFrom-Json
+    $absent = $payload.Reviewers | Where-Object Status -ceq 'absent'
+    Assert-True ($payload.TerminalStatus -ceq 'findings_ready' -and !$payload.MissingReviewOutputs.Count -and
+        ($payload.Reviewers.Letter -join ',') -ceq 'a,b,c' -and @($absent).Count -eq 1 -and $absent.Letter -ceq 'c' -and
+        $absent.Step -ceq 'review_c' -and $absent.Reason.Class -ceq 'usage_limit' -and $absent.Reason.ResetsAt -and
+        @($payload.Problems | Where-Object { $_.StartsWith('Reviewer c absent at review_c (usage_limit).') }).Count -eq 1) `
+        'The round with an absent reviewer lost the reviewer or its reset time.'
+    $fixed = $payload.Fix[0]
+    Assert-True ($fixed.Key -ceq 'merged' -and @($fixed.Votes -ceq 'absent').Count -ge 1 -and
+        @($fixed.Assessments | Where-Object { $_.Reviewer -ceq 'cross_check_c' }).Verdict -ceq 'absent' -and
+        @($fixed.Assessments | Where-Object Reviewer -ceq 'cross_check_c').Count -eq @($fixed.SourceIds).Count) `
+        'The absent reviewer lost its absent vote or verdict.'
+    $debug = & $debugReport -Ledger $ledger -Json | ConvertFrom-Json
+    Assert-True ($debug.Runs[0].AbsentReviewers.Count -eq 1 -and $debug.Runs[0].AbsentReviewers[0].Letter -ceq 'c' -and
+        $debug.Runs[0].AbsentReviewers[0].Step -ceq 'review_c' -and $debug.Runs[0].AbsentReviewers[0].ResetsAt) `
+        'The debug report lost the absent reviewer.'
+
+    # Fewer than two reviewers left: the round pauses and retries the reviews phase on resume. The
+    # coordinator exited before the pause reached the round ledger, so a resume session finds a claimed
+    # run with no event and checks it at once.
+    $limit.step = 'review_b'
+    $ledger = Join-Path $fixture 'too-few-state.json'
+    $reserved = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $reviewDirectory | ConvertFrom-Json
+    $null = & $ticketRound -Ledger $ledger -ClaimLaunch $reserved.RunId
+    $run = Get-ReviewRunPaths $reserved.RunId $reserved.EvidenceRoot
+    $lease = Start-ReviewRun $run $launch
+    try {
+        Write-ReviewRunStart $run $launch
+        foreach ($entry in $baselineSteps | Where-Object { $_.step -cin @('implement', 'review_a') }) {
+            Write-ReviewRunRecord $run 'node_start' @{ step = $entry.step; execution = $binding }
+            Write-ReviewRunRecord $run 'node_complete' @{ step = $entry.step; output = $entry.output; execution = $binding }
+        }
+        Write-ReviewRunRecord $run 'node_start' @{ step = 'review_b'; execution = $binding }
+        Write-ReviewRunRecord $run 'reviewer_absent' ($limit + @{ letter = 'b' }) -Durable
+        Write-ReviewRunRecord $run 'node_failed' $limit
+        Write-ReviewRunPause $run $workspace 'reviews' $limit
+    } finally {
+        $lease.Dispose()
+    }
+    $state = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    Assert-True (!$state.Event -and $state.LaunchClaimedAt) 'The fixture did not leave a claimed run without an event.'
+    $payload = & $worker -Ledger $ledger -RunId $state.RunId -WaitSeconds 0 | ConvertFrom-Json
+    Assert-True ($payload.TerminalStatus -ceq 'paused' -and $payload.Reason.Class -ceq 'usage_limit' -and
+        $payload.Reason.Step -ceq 'review_b' -and $payload.Reason.Provider -ceq 'claude' -and $payload.Recoverable -ceq 'resume' -and
+        $payload.NextPhase -ceq 'reviews' -and ($payload.Reviewers.Status -join ',') -ceq 'active,absent' -and
+        ($payload.SavedSteps -join ',') -ceq 'implement,review_a') 'Losing one of two reviewers did not pause the round.'
+
+    # A round paused twice: the second segment links to the first. A missing first segment leaves the
+    # reservation unclaimed, and restoring it lets the same reservation launch.
+    $ledger = Join-Path $fixture 'chain-state.json'
+    $reserved = & $ticketRound -Ledger $ledger -Start -Workspace $workspace -EvidenceRoot $evidence `
+        -FeatureReviewDirectory $fakeReview | ConvertFrom-Json
+    $segments = @()
+    $previous = $null
+    foreach ($attempt in 1..2) {
+        $segment = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        $segmentLaunch = $launch.Clone()
+        if ($previous) { $segmentLaunch.ResumeFrom = $previous }
+        $lease = Start-ReviewRun $segment $segmentLaunch
+        try {
+            Write-ReviewRunStart $segment $segmentLaunch
+            Write-ReviewRunPause $segment $workspace 'implement' @{ reason = 'user_pause'; step = 'implement' }
+        } finally {
+            $lease.Dispose()
+        }
+        $segments += $segment
+        $previous = $segment.Transcript
+    }
+    $hidden = "$($segments[0].Transcript).hidden"
+    Move-Item -LiteralPath $segments[0].Transcript -Destination $hidden
+    $rejected = $false
+    try {
+        $null = & $worker -Ledger $ledger -RunId $reserved.RunId -Launch -ResumeFrom $segments[1].Transcript
+    } catch { $rejected = $_.Exception.Message.Contains($segments[0].Transcript) }
+    $unclaimed = & $ticketRound -Ledger $ledger | ConvertFrom-Json
+    Assert-True ($rejected -and !$unclaimed.LaunchClaimedAt -and !$unclaimed.LaunchFailure) `
+        'A missing earlier segment did not stop the resume before the claim.'
+    Move-Item -LiteralPath $hidden -Destination $segments[0].Transcript
+    $chained = & $worker -Ledger $ledger -RunId $reserved.RunId -Launch -ResumeFrom $segments[1].Transcript | ConvertFrom-Json
+    Assert-True ($chained.TerminalStatus -ceq 'findings_ready' -and $chained.RoundId -ceq $segments[0].RunId) `
+        'The restored round did not resume from its second segment.'
 
     'Ticket round integration tests passed.'
 } finally {

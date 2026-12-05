@@ -3,11 +3,17 @@
 param(
     [Parameter(Mandatory)][string]$Ledger,
     [Parameter(Mandatory)][guid]$RunId,
-    [Parameter(Mandatory, ParameterSetName = 'Launch')][switch]$Launch,
+    [Parameter(Mandatory, ParameterSetName = 'Launch')]
+    [Parameter(Mandatory, ParameterSetName = 'Resume')]
+    [switch]$Launch,
     [Parameter(Mandatory, ParameterSetName = 'Launch')][string]$Feature,
     [Parameter(ParameterSetName = 'Launch')][string]$ContinueFrom,
     [Parameter(ParameterSetName = 'Launch')][string]$Corrections,
     [Parameter(ParameterSetName = 'Launch')][string]$Base,
+    # The transcript of the paused run to resume. Feature Review keeps its request and corrections.
+    [Parameter(Mandatory, ParameterSetName = 'Resume')][string]$ResumeFrom,
+    [Parameter(Mandatory, ParameterSetName = 'Pause')][switch]$Pause,
+    [Parameter(ParameterSetName = 'Pause')][ValidateRange(1, 86400)][int]$PauseWaitSeconds = 600,
     [Parameter(ParameterSetName = 'Attach')][ValidateRange(0, 86400)][int]$WaitSeconds = 0,
     [Parameter(ParameterSetName = 'Attach')][switch]$OutcomeOnly
 )
@@ -17,6 +23,10 @@ $update = Join-Path $PSScriptRoot 'Update-TicketRound.ps1'
 $Ledger = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Ledger)
 $round = & $update -Ledger $Ledger | ConvertFrom-Json
 $runKey = $RunId.ToString('D')
+if ($Pause -and $round.RunId -cne $runKey) {
+    # The run already ended and the ticket moved on. Nothing to pause.
+    return [ordered]@{ RunId = $runKey; Result = 'stale'; ActiveRunId = $round.RunId } | ConvertTo-Json -Compress
+}
 if ($round.RunId -cne $runKey) {
     throw "Run $runKey is no longer active in $Ledger. The active run is $($round.RunId)."
 }
@@ -32,11 +42,56 @@ $transcript = Join-Path $runDirectory 'transcript.jsonl'
 $launcherLog = Join-Path $coordinationDirectory 'launcher.log'
 $launcherExit = Join-Path $coordinationDirectory 'launcher-exit.json'
 
+if ($Pause) {
+    # Feature Review stops before its next phase. The caller keeps waiting for the terminal event.
+    $result = if ($round.Event) { 'ended' } elseif ($round.LaunchFailure) { 'launch_failed' }
+        elseif (!$round.LaunchClaimedAt) { 'not_launched' } else { 'not_started' }
+    if ($result -ceq 'not_started') {
+        # The launcher creates the run directory after it validates its arguments. Wait until it does or
+        # the launch ends. The bound only guards against a claim whose launcher never started.
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (![IO.Directory]::Exists($runDirectory) -and ![IO.File]::Exists($launcherExit) -and
+            $clock.Elapsed.TotalSeconds -lt $PauseWaitSeconds) {
+            Start-Sleep -Milliseconds 100
+            $current = & $update -Ledger $Ledger | ConvertFrom-Json
+            if ($current.RunId -cne $runKey -or $current.LaunchFailure -or $current.Event) { break }
+        }
+        if ([IO.Directory]::Exists($runDirectory)) {
+            $suspend = Join-Path $review 'scripts/Suspend-ReviewRun.ps1'
+            $result = (& $suspend -RunId $RunId -EvidenceRoot $evidence | ConvertFrom-Json).Result
+        } elseif ([IO.File]::Exists($launcherExit) -or $current.LaunchFailure) {
+            $result = 'launch_failed'
+        }
+    }
+    return [ordered]@{ RunId = $runKey; Result = $result } | ConvertTo-Json -Compress
+}
+
 if ($Launch) {
     if ([bool]$ContinueFrom -ne [bool]$Corrections) { throw 'Supply both -ContinueFrom and -Corrections to continue.' }
 
     $launcher = Join-Path $review 'Invoke-FeatureReview.ps1'
-    $arguments = @{ Workspace = $round.Workspace; Feature = $Feature; RunId = $RunId; EvidenceRoot = $evidence }
+    $arguments = @{ Workspace = $round.Workspace; RunId = $RunId; EvidenceRoot = $evidence }
+    if ($ResumeFrom) {
+        # Check the paused transcripts before the claim, so a bad path leaves the reservation launchable.
+        # Each earlier segment of the round, linked by resume_from, must also end with a pause.
+        # The launcher validates the rest.
+        $segment = $ResumeFrom
+        $seen = [Collections.Generic.HashSet[string]]::new()
+        while ($segment) {
+            $records = try {
+                @(Get-Content -LiteralPath $segment -Encoding UTF8 | Where-Object { $_.Trim() })
+            } catch { @() }
+            $first = try { $records[0] | ConvertFrom-Json } catch { $null }
+            $last = try { $records[-1] | ConvertFrom-Json } catch { $null }
+            if (!$seen.Add($segment) -or $first.type -cne 'workflow_start' -or $last.type -cne 'workflow_paused') {
+                throw "Cannot resume from '$ResumeFrom'. The paused transcript '$segment' is missing or incomplete. Restore it and launch again."
+            }
+            $segment = $first.resume_from
+        }
+        $arguments.ResumeFrom = $ResumeFrom
+    } else {
+        $arguments.Feature = $Feature
+    }
     if ($ContinueFrom) {
         $arguments.ContinueFrom = $ContinueFrom
         $arguments.Corrections = $Corrections
@@ -79,6 +134,7 @@ if ($Launch) {
 
 $response = [ordered]@{
     RunId = $runKey
+    RoundId = $null
     State = 'awaiting_launch'
     TerminalStatus = $null
     EventId = $null
@@ -90,10 +146,16 @@ $response = [ordered]@{
     LauncherLog = $launcherLog
     LauncherExit = $launcherExit
     Message = $null
+    Reason = $null
+    Recoverable = $null
+    NextAction = $null
+    NextPhase = $null
     Completed = $null
     Problems = @()
     MissingReviewOutputs = @()
     Implementer = $null
+    Reviewers = @()
+    SavedSteps = @()
     Fix = @()
     FixIfEvidenceFound = @()
     NotFixed = @()
@@ -145,10 +207,12 @@ try {
         if ($record.Action -ceq 'handle') {
             $response.State = 'terminal'
             $response.Message = $record.Event.Message
+            foreach ($field in 'Reason', 'Recoverable', 'NextAction', 'NextPhase') { $response[$field] = $record.Event.$field }
             $report = & (Join-Path $PSScriptRoot 'Get-RoundFindings.ps1') -Transcript $transcript `
                 -Workspace $round.Workspace -FeatureReviewDirectory $review | ConvertFrom-Json
             if ($report.RunId -cne $runKey) { throw "The report has a different run ID. Inspect $transcript" }
-            foreach ($field in 'Completed', 'Problems', 'MissingReviewOutputs', 'Implementer', 'Fix', 'FixIfEvidenceFound', 'NotFixed', 'Discarded') {
+            foreach ($field in 'RoundId', 'Completed', 'Problems', 'MissingReviewOutputs', 'Implementer', 'Reviewers', 'SavedSteps',
+                'Fix', 'FixIfEvidenceFound', 'NotFixed', 'Discarded') {
                 $response[$field] = $report.$field
             }
         } elseif ($record.RunId -ceq $runKey) {

@@ -5,7 +5,7 @@ description: Implement a ticket, task, or bug completely and leave it ready for 
 
 # Implement ticket
 
-Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the feature-review skill. This skill adds the planning, the round loop, and the handover. feature-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers". The one exception is the data-sharing question in section 2, which names the providers read from `models.yaml`.
+Take a ticket to an uncommitted change that is ready for human review. Every implementation pass and every review runs through the feature-review skill. This skill adds the planning, the round loop, and the handover. feature-review's `models.yaml` decides which provider and model implement and review, so never name or assume one; say "the implementer" and "the reviewers". There are two exceptions: the data-sharing question in section 2, which names the providers read from `models.yaml`, and the failure block in section 3, which names the provider and model that stopped.
 
 ## Ground rules
 
@@ -13,7 +13,23 @@ Take a ticket to an uncommitted change that is ready for human review. Every imp
 - From the brief onward, the coordinator only routes the work. Reserve, launch, and wait for rounds, use the round scripts to classify findings, send corrections, ask the user, and hand over. Never read code, build, test, or run commands other than the round scripts.
 - Keep one active Feature Review run. Reattach to the active run when its outcome is unknown.
 - Never run commands the workspace's instruction files reserve for the user, such as commands that change accounts, spend currency, or consume entitlements. List them in the handover instead.
-- Keep a JSON ticket ledger outside the workspace so it survives context compaction. Save the brief, each round's launch arguments and transcript, the implementer's report, the classified findings, dismissed issue keys, and the corrections.
+- Keep a JSON ticket ledger outside the workspace so it survives context compaction and a new session. Save the brief, the decisions and answers, the `round-state.json` path, the selected Feature Review directory, the launch arguments of each reserved run by run ID before its launch, each round's transcript and `RoundId`, each handled `EventId`, the implementer's report, the classified findings, dismissed issue keys, the corrections, pending corrections, and any `Paused` entry.
+
+## Resume in a new session
+
+`/implement-ticket resume <ticket ledger>` continues a ticket in a new session, for example after the coordinator's own usage ran out. This invocation is the user's "resume". Do not wait for a second one. A new session started any other way never launches a paused ticket on its own.
+
+1. Read the ticket ledger: the brief, decisions, answers, `round-state.json` path, Feature Review directory, handled `EventId`s, pending corrections, dismissals, and any `Paused` entry. Do not plan again or ask the approved questions again.
+2. Read the round state with `Update-TicketRound.ps1 -Ledger '<round-state.json>'`.
+3. Continue from the last handled event. The invocation's "resume" carries through these steps. Before any launch, stop and ask the user if the reset time in `NextAction` has not passed yet. Take the first case that applies:
+   - If the round state has an `Event` whose `EventId` the ticket ledger has not handled, recover its compact result with the recovery command in section 3 and handle it. If it is `paused`, or `failed` with `Recoverable: resume`, record it, show the failure block for information, and go on to the resume case below without waiting.
+   - If it has no `Event` and the run was claimed, check it at once with the recovery command, `-WaitSeconds 0`, and without `-OutcomeOnly`. If that returns a `paused` event, or `failed` with `Recoverable: resume`, it was already on disk: handle it as in the first case and resume. Otherwise reattach with the recovery command and the same run ID.
+   - If it has no `Event` and no claim, launch the reserved run with the launch arguments saved for that run ID. If none are saved, use the last `History` entry: for `paused`, launch with `-ResumeFrom '<that entry's Transcript>'`; for `failed`, launch with the arguments saved for that failed run ID. Do not call `-Advance`; the run is already reserved.
+   - If the round state's `Event` is `paused`, resume as section 3 says under "Resume". If it is `failed` with `Recoverable: resume`, relaunch it as "Paused or failed" in section 3 says.
+   - If the ticket ledger has a `Paused` entry between rounds, reserve and launch the next round as usual.
+   - Otherwise go on as section 3 says for that event, using the saved corrections.
+
+   This carried "resume" covers only the state found at the start, including an event the first check finds on disk. If a run launched in this session pauses or fails, wait for the user.
 
 ## 1. Understand the ticket
 
@@ -94,7 +110,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
   -Ledger '<round-state.json>' -RunId '<run ID>' -WaitSeconds 55 -OutcomeOnly
 ```
 
-Handle the helper's compact JSON when the run reaches a terminal event or a blocker. It includes the run and event IDs, terminal status, transcript and evidence paths, problems, missing outputs, implementer details including questions, and the `Fix`, `FixIfEvidenceFound`, `NotFixed`, and `Discarded` lists. Keep the raw launcher log, prompts, and provider output in the evidence root. The launcher log is at `<evidence root>/<run ID>.coordination/launcher.log`. Feature Review creates `<evidence root>/<run ID>/` for the transcript, terminal event, and step evidence.
+Handle the helper's compact JSON when the run reaches a terminal event or a blocker. It includes the run and event IDs, terminal status, transcript and evidence paths, problems, missing outputs, implementer details including questions, `Reviewers`, `SavedSteps`, and the `Fix`, `FixIfEvidenceFound`, `NotFixed`, and `Discarded` lists. Paused and failed events add `Reason`, `Recoverable`, and `NextAction`. A paused event adds `NextPhase`. Keep the raw launcher log, prompts, and provider output in the evidence root. The launcher log is at `<evidence root>/<run ID>.coordination/launcher.log`. Feature Review creates `<evidence root>/<run ID>/` for the transcript, terminal event, and step evidence.
 
 A saved event or `terminal.json` can recover the same compact result. The ledger accepts repeated events for the active run and ignores stale events. Key saved findings and progress by `EventId` so repeated delivery can finish handling without duplicating them.
 
@@ -109,20 +125,70 @@ pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
   -Ledger '<round-state.json>' -RetryLaunch '<failed run ID>'
 ```
 
+### Pause
+
+When the user says "pause" during a round, run the pause once and keep waiting for the terminal event with the recovery command.
+
+```bash
+pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
+  -Ledger '<round-state.json>' -RunId '<run ID>' -Pause
+```
+
+Right after a launch, it waits until the launcher creates the run, so the request is delivered. It prints one JSON line with `Result`:
+
+- `requested` or `already_requested`: record `Paused` with the reason and the UTC time. Tell the user the round stops before its next phase, and steps already running finish first. Do not name or guess a phase. Give the prompt-cache notice below. Keep waiting for the terminal event.
+  - If the round ends `paused`, handle it as "Paused or failed" in "Handle the outcome" says.
+  - If the round ends `findings_ready` or `implementer_blocked` instead, the request came too late to stop this round. Say so in one line. Handle the result as usual. For `implementer_blocked`, ask the implementer's questions as "Blocked implementer" says. For `findings_ready`, run the "Done?" check. Keep `Paused` with phase `between_rounds` only if another round is needed, and launch it only on "resume". Otherwise clear `Paused` and hand over.
+- `not_launched`: the reserved run was not launched. Do not launch it. Record `Paused`.
+- `ended` or `stale`: the run already finished. Handle its result. Do not record `Paused`.
+- `launch_failed`: the launch failed before the run started. Handle it with the recovery command. Do not record `Paused`.
+- `not_started`: the launcher did not create the run within the wait, so nothing was paused. Do not record `Paused`. Tell the user. Check the state with the recovery command with `-WaitSeconds 0` and without `-OutcomeOnly`. When `State` is `running`, run the pause again.
+
+Between rounds, do not launch the next round, and record `Paused` with phase `between_rounds`. Each `Paused` entry in the ticket ledger has the reason and the UTC time, and the phase when it is known. Once per ticket, tell the user that the prompt cache will have expired on resume, so the resume costs more.
+
+### Resume
+
+Resume only when the user says "resume", or "continue" while a run is paused, or invokes `/implement-ticket resume <ticket ledger>`. Never resume on your own, even after the reset time.
+
+- **Paused run.** While the paused event is the round state's `Event`, reserve the next run with `Update-TicketRound.ps1 -Advance '<paused event ID>'`. If the round state already has an unclaimed reservation after the paused run in `History`, skip `-Advance` and launch that run with the `-ResumeFrom` saved for its run ID. Save its launch arguments in the ticket ledger by the new run ID: `-ResumeFrom '<paused transcript>'`. Launch it with `-ResumeFrom` instead of `-Feature`. Feature Review keeps the brief, the corrections, and the finished steps. If the helper says it cannot resume from the transcript, the reservation stays unclaimed. Restore the paused transcript and launch again.
+
+  ```bash
+  pwsh -NoProfile -File '<skill dir>/scripts/Invoke-TicketRound.ps1' \
+    -Ledger '<round-state.json>' -RunId '<run ID>' -Launch -ResumeFrom '<paused transcript>'
+  ```
+- **Paused between rounds.** Reserve and launch the next round as usual, with the saved corrections or the implementer's answers.
+
+Remove `Paused` from the ticket ledger when the resume is launched.
+
 ### Handle the outcome
 
 `Get-RoundFindings.ps1` routes Feature Review's outcomes. `Fix` contains `fix` issues. `FixIfEvidenceFound` contains `fix_if_evidence_found` issues. `NotFixed` contains `not_fixed` issues with a reason: `low_priority`, `peer_disputed`, `peer_needs_evidence`, or `not_cross_checked`. The reasons `peer_disputed` and `peer_needs_evidence` mean the median vote is a dispute or a request for evidence, respectively. Resolved issues leave the open lists. `Discarded` contains resolved issues whose implementer evidence result was `not_found`.
 
-Save the lists, implementer report, and transcript in the ledger. Record whether each review round had usable triage. Apply recorded user dismissals before reporting progress. Present the reported issues with their location, evidence, impact, proposed fix, disposition, and source IDs. List every entry in `Votes`. For each peer assessment in `Assessments`, give its `Reviewer` and `Verdict`. Show carried issues as pending verification. Include any `SuspectedFalsePositive` flag with its reason and evidence. The flag leaves the issue's outcome in effect. Show available unassessed findings with their reason.
+Save the lists, implementer report, transcript, and `RoundId` in the ledger. If `Problems` says the workspace changed since a pause, or could not be verified, show it and ask the user whether to go on with the round before you handle its findings. Record the answer in the ticket ledger. This applies to direct and recovered results. Record whether each review round had usable triage. Apply recorded user dismissals before reporting progress. Present the reported issues with their location, evidence, impact, proposed fix, disposition, and source IDs. List every entry in `Votes`; an `absent` vote or verdict comes from a reviewer that dropped out. For each peer assessment in `Assessments`, give its `Reviewer` and `Verdict`. Show carried issues as pending verification. Include any `SuspectedFalsePositive` flag with its reason and evidence. The flag leaves the issue's outcome in effect. Show available unassessed findings with their reason.
 
-1. **Failure or lost evidence.** Stop if the event is `failed`, the helper returns `launch_failed` or `missing_evidence`, or the report has missing review outputs. Mark any available findings from that round as partial. Give the failure message, relevant problems, missing steps or files, and exact paths to inspect. Use the terminal event and launcher log if the report is unavailable. Give the next action the evidence supports. If `Problems` says Feature Review returned unmerged findings because triage was missing or unusable, report the problem and use those findings. Keep the last usable triage in the ledger as the reference for the handover. Carry forward the previous review round's open `Fix` and `FixIfEvidenceFound` entries, including any issues it carried forward. Keep them pending verification by `Key` and save them in the ledger. Use the next usable triage result to replace the pending list.
-2. **Blocked implementer.** If `Implementer.Status` is `blocked`, give its summary, exact transcript path, and questions for the user. Save the answers and reserve the retry as described below. If the implementer is missing a permission, ask the user to grant it in the host or provider settings. Retry after the user confirms. Never change those settings yourself. Continue from the blocked run and include the answers in corrections.
-3. **User decisions.** Ask the user about decisions the reported issues need. Record dismissed issues by `Key` in the ticket ledger. Leave them out of corrections and report them from then on under `NotFixed` with reason `dismissed_by_user`. Keep their reported details and votes in the ledger for the handover.
-4. **Done?** Leave the loop when both fix lists and the pending verification list are empty after user dismissals. A conditional issue stops counting once triage marks it resolved.
-5. **Round cap.** After round 3, if either fix list or the pending verification list has issues, show the user what remains and ask whether to run another round or hand over with those issues open.
-6. **Corrections.** Include any user answers. For each `Fix` issue, include `Key`, `SourceIds`, location, evidence, impact, and proposed fix. For each `FixIfEvidenceFound` issue, include `Outcome`, `Key`, `SourceIds`, `Votes`, and every `EvidenceChecks` entry, including `EvidenceToCheck`, `IfFound`, `IfNotFound`, and `Priority`. Include carried issues with the same fields and mark them pending verification. Qualify earlier local source IDs with their original run ID.
+1. **Paused or failed.** On a `paused` or `failed` event, give the failure block below and wait for the user. The one exception is the event a `/implement-ticket resume` session finds at its start; see "Resume in a new session". Record `Paused` for a paused event. Save the event, the block, and the launch arguments of the run in the ticket ledger.
 
-Save the corrections in the ticket ledger before launch. Use the handled terminal `EventId` to reserve the next run. Repeated or stale events cannot reserve another run. The new reservation keeps the saved evidence root.
+   ```text
+   Stopped: <Reason.Step> · <Reason.Provider> <Reason.Model> · <Reason.Class and Message> · resets <Reason.ResetsAt as local time>
+   Saved: <SavedSteps, or none> · ticket ledger <path>
+   Next: <one line from Recoverable and NextAction>
+   ```
+
+   Leave out the parts the event does not give. Build `Next` from `Recoverable`:
+   - `resume`: say "resume" after <reset time>. Without a reset time, say "resume" when usage is available. For a user pause, say "resume" when ready.
+   - `retry`: say "retry" now.
+   - `fresh`: start fresh because <the cause from `NextAction` or `Message`>, after you fix <what the user must fix>.
+
+   On "resume" for a `paused` event, resume as described above. A `failed` event with `Recoverable: resume` has no paused transcript, so never use `-ResumeFrom` for it. Explain the reset time from `NextAction`. When the user says "resume" after it, reserve the next run with `-Advance '<failed event ID>'` and launch it with the failed run's saved launch arguments. On "retry" for `Recoverable: retry`, or "start fresh" for `Recoverable: fresh` after the user fixed the cause, reserve and launch the same way. Right after `-Advance`, save the failed run's launch arguments in the ticket ledger under the new run ID, before the launch.
+2. **Lost evidence.** Stop if the helper returns `launch_failed` or `missing_evidence`, or the report has missing review outputs. Mark any available findings from that round as partial. Give the failure message, relevant problems, missing steps or files, and exact paths to inspect. Use the terminal event and launcher log if the report is unavailable. Give the next action the evidence supports. If `Problems` says Feature Review returned unmerged findings because triage was missing or unusable, report the problem and use those findings. Keep the last usable triage in the ledger as the reference for the handover. Carry forward the previous review round's open `Fix` and `FixIfEvidenceFound` entries, including any issues it carried forward. Keep them pending verification by `Key` and save them in the ledger. Use the next usable triage result to replace the pending list.
+3. **Dropped reviewer.** For each `Reviewers` entry with `Status: absent`, give one progress line: "Reviewer <Letter> was absent from <Step>; usage resets <Reason.ResetsAt as local time, or unknown>." The round goes on. Keep the absent reviewers with the round's findings in the ticket ledger.
+4. **Blocked implementer.** If `Implementer.Status` is `blocked`, give its summary, exact transcript path, and questions for the user. Save the answers and reserve the retry as described below. While `Paused` is recorded, reserve it only on "resume". If the implementer is missing a permission, ask the user to grant it in the host or provider settings. Retry after the user confirms. Never change those settings yourself. Continue from the blocked run and include the answers in corrections.
+5. **User decisions.** Ask the user about decisions the reported issues need. Record dismissed issues by `Key` in the ticket ledger. Leave them out of corrections and report them from then on under `NotFixed` with reason `dismissed_by_user`. Keep their reported details and votes in the ledger for the handover.
+6. **Done?** Leave the loop when both fix lists and the pending verification list are empty after user dismissals. A conditional issue stops counting once triage marks it resolved.
+7. **Round cap.** After round 3, if either fix list or the pending verification list has issues, show the user what remains and ask whether to run another round or hand over with those issues open.
+8. **Corrections.** Include any user answers. For each `Fix` issue, include `Key`, `SourceIds`, location, evidence, impact, and proposed fix. For each `FixIfEvidenceFound` issue, include `Outcome`, `Key`, `SourceIds`, `Votes`, and every `EvidenceChecks` entry, including `EvidenceToCheck`, `IfFound`, `IfNotFound`, and `Priority`. Include carried issues with the same fields and mark them pending verification. Qualify earlier local source IDs with the `RoundId` of the round that reported them. After a pause and resume, `RoundId` is the round's first run, not the resumed run's `RunId`.
+
+Save the corrections in the ticket ledger before launch as pending corrections. Use the handled terminal `EventId` to reserve the next run. Repeated or stale events cannot reserve another run. The new reservation keeps the saved evidence root.
 
 ```bash
 pwsh -NoProfile -File '<skill dir>/scripts/Update-TicketRound.ps1' \
@@ -135,7 +201,7 @@ Use the implementer's report and triage output to give the user what matters now
 
 - **Changes.** Use the implementer's `Summary` from each round to describe the final behavior. Include the checks the implementer reported running and any limits it reported.
 - **Decisions.** Include the user's decisions and the implementer's `Assumptions` and `Questions` that still apply.
-- **Issues found and not fixed.** Use the last usable triage and the ledger's user dismissals. Give each issue's location, a short description, and its disposition and reason. List every entry in `Votes` and give the `Reviewer` and `Verdict` for every entry in `Assessments`. Include any `SuspectedFalsePositive` reason and evidence for the reported issues.
+- **Issues found and not fixed.** Use the last usable triage and the ledger's user dismissals. Give each issue's location, a short description, and its disposition and reason. List the present entries in `Votes` and give the `Reviewer` and `Verdict` for every present entry in `Assessments`. Mark the reviewers that were absent, from `absent` votes and verdicts and the round's absent reviewers, instead of listing those votes. Include any `SuspectedFalsePositive` reason and evidence for the reported issues.
 - **Discarded issues.** Use the latest triage-confirmed disposition for each `Key`. Read the ledger in round order through the last usable triage. Keep the latest `Discarded` entry until later triage reports the key open again. Keep superseded discards in the ledger for debug history. For each remaining discard, give the issue's key, location, the implementer's evidence, and triage's note.
 - **Checks for you to run.** List the exact commands reserved for the user in the plan, including host checks the implementer lacked access to run. Include the target environment and, where applicable, the account, expected state change, and how to verify it.
 
@@ -156,7 +222,7 @@ pwsh -NoProfile -File '<skill dir>/scripts/Get-TicketDebugReport.ps1' \
   -Ledger '<round-state.json>' -HostSession '<coordinating session transcript>'
 ```
 
-It reads the round ledger, each run's Feature Review report, and the coordinating session's transcript. It prints Markdown tables for the runs, their steps (including triage), and the coordinating session, with model, effort, requests, turns, active time, tokens, and cost, then the totals. Runs are numbered in start order, and each step is labeled `<run> · <step>`. Show the tables as printed. Add only what the files cannot show, such as user wait intervals, pauses, and reattaches from the ticket ledger. Do not recompute the figures. Add `-Json` for the raw data.
+It reads the round ledger, each run's Feature Review report, and the coordinating session's transcript. It prints Markdown tables for the runs, their steps (including triage), and the coordinating session, with model, effort, requests, turns, active time, tokens, and cost, then the totals. Runs are numbered in start order, and each step is labeled `<run> · <step>`. Show the tables as printed. The runs table shows paused runs with their reason, resumed runs with the run they resume, and absent reviewers. Add only what the files cannot show, such as user wait intervals, pauses between rounds, and reattaches from the ticket ledger. Do not recompute the figures. Add `-Json` for the raw data.
 
 - **Coordinating session transcript.** On Codex, the `rollout-*-<thread ID>.jsonl` file under `~/.codex/sessions/<year>/<month>/<day>/` for the day the ticket started. The report adds the Codex subsessions that name it as their parent, such as approval reviews. In Claude Code, `~/.claude/projects/<project path with each / replaced by ->/<session ID>.jsonl`, and the report adds its subagent transcripts. Without `-HostSession`, the report covers only the Feature Review runs.
 - **Older ledgers.** A round ledger written before it kept a run history lists only the last run. Pass the earlier run IDs with `-RunId`. The ticket ledger has them.

@@ -8,7 +8,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $reportScript = Join-Path $FeatureReviewDirectory 'scripts/Get-ReviewRunReport.ps1'
-$report = & $reportScript -Transcript $Transcript -Workspace $Workspace | ConvertFrom-Json
+# The continuation fields give the round ID that qualifies this round's source IDs in later rounds.
+$report = & $reportScript -Transcript $Transcript -Workspace $Workspace -IncludeContinuation | ConvertFrom-Json
 
 $fix = [Collections.Generic.List[object]]::new()
 $fixIfEvidenceFound = [Collections.Generic.List[object]]::new()
@@ -48,11 +49,17 @@ $discarded = @(foreach ($issue in $report.Resolved) {
 
 [pscustomobject]@{
     RunId = $report.RunId
+    # The first run of a paused and resumed round. Later rounds cite this round's source IDs with it.
+    RoundId = $(if ($report.RoundId) { $report.RoundId } else { $report.RunId })
     Completed = $report.Completed
     Transcript = $report.Transcript
     Problems = @($report.Problems)
     MissingReviewOutputs = @($report.MissingReviewOutputs)
     Implementer = $report.Implementer
+    # Each reviewer's status. Absent votes and verdicts stay in the findings unchanged.
+    Reviewers = @($report.Reviewers)
+    # Completed steps that a resume or a later round keeps.
+    SavedSteps = @($report.Steps | ForEach-Object Step)
     Fix = @($fix)
     FixIfEvidenceFound = @($fixIfEvidenceFound)
     NotFixed = @($notFixed)
